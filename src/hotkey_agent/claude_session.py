@@ -118,6 +118,18 @@ def _which_prefer_exe(name: str) -> str | None:
     return None
 
 
+def known_claude_locations() -> list[Path]:
+    """Standard install locations of the Claude Code CLI on Windows (native installer first)."""
+    out: list[Path] = []
+    home = os.environ.get("USERPROFILE")
+    if home:
+        out.append(Path(home) / ".local" / "bin" / "claude.exe")
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        out.append(Path(appdata) / "npm" / "claude.cmd")
+    return out
+
+
 def resolve_claude_command(cfg: Config) -> list[str]:
     """``cfg.general.claude_command`` with argv[0] resolved to a full path (``.exe`` preferred).
 
@@ -131,6 +143,13 @@ def resolve_claude_command(cfg: Config) -> list[str]:
     if Path(first).is_file():
         return [first, *rest]
     found = _which_prefer_exe(first)
+    if found is None and first.lower() in ("claude", "claude.exe"):
+        # The official native installer puts claude.exe in %USERPROFILE%\.local\bin but does not add it to
+        # PATH; npm installs a shim in %APPDATA%\npm. Look there before giving up.
+        for cand in known_claude_locations():
+            if cand.is_file():
+                found = str(cand)
+                break
     if found is None:
         raise FileNotFoundError(f"claude command not found: {Path(first).name}")
     if Path(found).suffix.lower() in (".cmd", ".bat"):

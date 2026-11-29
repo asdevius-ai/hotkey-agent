@@ -686,3 +686,17 @@ def test_sink_may_resubmit_from_callback(make_mgr):
     mgr._sink = chained
     mgr.submit("a", "перше", "haiku")
     assert rec.finished("b").status == "success" and box["ok"]
+
+
+def test_resolve_claude_falls_back_to_native_install_dir(tmp_path, monkeypatch):
+    from hotkey_agent import claude_session as cs
+    from hotkey_agent.config import Config
+
+    exe = tmp_path / ".local" / "bin" / "claude.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(cs, "_which_prefer_exe", lambda name: None)
+    cfg = Config()
+    cfg.general.claude_command = ["claude"]
+    assert cs.resolve_claude_command(cfg) == [str(exe)]

@@ -14,6 +14,7 @@ htmlcov/
 build/
 dist/
 installer/Output/
+packaging/Output/
 *.spec.bak
 
 # Runtime data (never commit user data)
@@ -22,7 +23,7 @@ logs/
 *.sqlite
 *.sqlite3
 *.db
-history.*
+/history.sqlite3*
 config.toml
 macros.toml
 usage.json
@@ -34,6 +35,9 @@ usage.json
 .env.*
 *.pem
 *.key
+*.pfx
+*.p12
+.claude/.credentials.json
 credentials*.json
 
 # Claude Code local files

@@ -2,5 +2,31 @@
   "attribution": {
     "commit": "",
     "pr": ""
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(git push*)",
+            "command": "uv run python scripts/check_secrets.py --hook",
+            "timeout": 120
+          }
+        ]
+      },
+      {
+        "matcher": "PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "PowerShell(git push*)",
+            "command": "uv run python scripts/check_secrets.py --hook",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
   }
 }

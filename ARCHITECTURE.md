@@ -24,6 +24,13 @@ hotkey-agent.exe (GUI, PySide6, single instance)
 * Pause / cancel / kill-switch are enforced in the proxy (gate before every input tool), so the agent
   physically cannot click/type while paused, independent of what the model decides.
 * Real user input is detected by low-level hooks in the GUI process (injected flag filtering).
+* Destructive calls (see `tool_policy.is_destructive_call`) need an explicit "Так" in the island
+  (IPC `confirm`) before the proxy forwards them; this does not depend on the model asking first.
+* Frozen build ships TWO exes in one PyInstaller one-folder dist: `hotkey-agent.exe` (windowed GUI) and
+  `hk-mcp-proxy.exe` (console subsystem, reliable stdio). From source the proxy is
+  `[sys.executable, "-m", "hotkey_agent.mcp_proxy"]`.
+* `claude` children are assigned to a Win32 Job Object with KILL_ON_JOB_CLOSE, so a GUI crash leaves no
+  orphaned claude / proxy / windows-mcp processes.
 
 ## 2. Package layout and ownership
 
@@ -36,6 +43,8 @@ hotkey-agent.exe (GUI, PySide6, single instance)
 | `config.py` | dataclass config, TOML load/save, defaults, validation | implementer (2a) |
 | `i18n/__init__.py`, `i18n/uk.py` | `t(key, **fmt)`, Ukrainian strings | implementer (2a); later keys added by orchestrator |
 | `logging_setup.py` | rotating logs, command/tool-call log toggle | implementer (2a) |
+| `tool_policy.py` | whitelist defaults, PAUSE_TOOLS, destructive-call check (single source of truth) | orchestrator |
+| `events.py` | TaskEvent dataclasses (§7) shared by session, app, UI | hard-problems (2a) |
 | `history.py` | SQLite history | implementer (2a) |
 | `stream_protocol.py` | stream-json parse/encode, typed events | hard-problems (2a) |
 | `claude_session.py` | claude processes, restart, model routing, task lifecycle | hard-problems (2b) |
@@ -92,8 +101,7 @@ are used. Saving is atomic (write temp + replace).
 @dataclass class ContextCfg:  active_window=True; selected_text=True; clipboard=True; max_chars=4000
                               selection_copy_fallback=True
 @dataclass class ToolsCfg:    windows_mcp_version="0.9.0"; vision_fallback=False
-                              whitelist: list[str] = [Click, Type, Scroll, Move, Shortcut, Wait, WaitFor, Snapshot,
-                                 App, PowerShell, Clipboard, Process, MultiSelect, MultiEdit, DisplayInventory]
+                              whitelist: list[str] = list(tool_policy.DEFAULT_WHITELIST)
 @dataclass class CdpCfg:      enabled=False; port=9222
 @dataclass class SessionCfg:  idle_rotate_minutes=10; max_turns_per_process=30; restart_backoff_max_s=30
 @dataclass class UsageCfg:    budget_usd_5h=5.0; budget_usd_week=50.0
@@ -149,14 +157,18 @@ def build_argv(cfg: Config, model: str, mcp_config_path: Path, system_prompt: st
 def write_mcp_config(cfg: Config, ipc_address: str, ipc_authkey_hex: str) -> Path  # runtime_dir()/mcp.json
 def route_model(text: str, default_model: str) -> tuple[str, str]   # "!!x"->("opus","x"), "!x"->("sonnet","x")
 
+class Busy(RuntimeError): ...                       # defined in claude_session.py
+def resolve_claude_command(cfg: Config) -> list[str]  # shutil.which on argv[0], prefers .exe; raises FileNotFoundError
+
 class SessionManager:
-    def __init__(self, cfg: Config, sink: Callable[[TaskEvent], None]) -> None   # sink called from worker threads
+    def __init__(self, cfg: Config, sink: Callable[[TaskEvent], None],
+                 ipc_address: str, ipc_authkey_hex: str) -> None   # sink called from worker threads
     def start(self) -> None                          # pre-starts the default model process
     def submit(self, task_id: str, prompt: str, model: str) -> None   # one task at a time; raises Busy
     def cancel(self, task_id: str, reason: str = "killed") -> None    # kills the process tree, emits TaskFinished(stopped)
     def shutdown(self) -> None                       # graceful: close stdin, wait 3 s, kill tree
 ```
-TaskEvent dataclasses (also used by app/UI):
+TaskEvent dataclasses live in `events.py` (also used by app/UI):
 ```python
 TaskStarted(task_id, model)
 TaskStep(task_id, text)                 # human-readable step, e.g. t("step.app_launch", name="Блокнот")
@@ -168,12 +180,17 @@ RateLimitInfo(info: dict)
 ```
 Behaviour: argv contains `-p --input-format stream-json --output-format stream-json --verbose --model <m>
 --tools "" --strict-mcp-config --mcp-config <file> --allowedTools <mcp__hk__X ...> --permission-mode dontAsk
---append-system-prompt <text> --no-session-persistence --disable-slash-commands`; never
-`--dangerously-skip-permissions`, never `--bare`. cwd = `workspace_dir()`. Child created with
-`CREATE_NO_WINDOW`. Crash -> `SessionStatus(crashed)`, running task finishes with `error`, restart with
-exponential backoff (1,2,4..max). Process is rotated (fresh one started, old closed) after
-`idle_rotate_minutes` idle or `max_turns_per_process` turns. `short` = first sentence of the result,
-<= 200 chars.
+--append-system-prompt-file <runtime_dir()/system_prompt.txt> --setting-sources project
+--no-session-persistence --disable-slash-commands` (flags verified against claude 2.1.330; the
+`-file` variant avoids passing multi-line Ukrainian text through argv; `--setting-sources project` with
+an empty cwd keeps the user's own hooks/settings out of agent sessions). Never
+`--dangerously-skip-permissions`, never `--bare` (it disables subscription OAuth).
+Env for the child: inherited + `MCP_TIMEOUT=180000` (first uvx run downloads Python 3.14 + deps) and
+`MCP_TOOL_TIMEOUT=900000` (a gated call may wait for pause/confirm). cwd = `workspace_dir()`. Child
+created with `CREATE_NO_WINDOW` and put into the Job Object. Crash -> `SessionStatus(crashed)`, running
+task finishes with `error`, restart with exponential backoff (1,2,4..max). Process is rotated (fresh one
+started, old closed) after `idle_rotate_minutes` idle or after `max_turns_per_process` TASKS.
+`short` = first sentence of the result, <= 200 chars.
 
 ## 8. IPC (`ipc.py`)
 
@@ -191,21 +208,33 @@ def ipc_request(address: str, authkey_hex: str, msg: dict, timeout: float) -> di
 Messages proxy -> app:
 * `{"op":"gate","call_id":str,"tool":str,"args":dict}` -> `{"allow":bool,"reason":str}`; the app blocks the
   reply while paused (up to the pause cancel), replies `allow:false` when cancelled/killed/no task.
+* `{"op":"confirm","call_id":str,"tool":str,"args":dict,"summary":str}` -> `{"allow":bool}` (destructive call;
+  island shows the action, buttons "Так"/"Ні")
 * `{"op":"ask","call_id":str,"question":str,"options":list[str],"allow_text":bool}` -> `{"answer":str|None}`
 * `{"op":"tool_done","call_id":str,"tool":str,"args":dict,"ok":bool,"duration_ms":int,"summary":str}` -> `{}`
-* `{"op":"config"}` -> `{"whitelist":[...],"vision":bool,"pause_tools":[...]}`
+* `{"op":"config"}` -> `{"whitelist":[...],"vision":bool,"windows_mcp_version":str,"uvx":[...]}`
+
+Timeouts (client side): connect 2 s; `gate` 600 s, `confirm`/`ask` 300 s, others 5 s. Expiry or any
+IPC error = deny / `answer:null` (fail closed). The app side never blocks longer than these: `gate`
+returns as soon as the pause ends (auto-resume, "Продовжити") or is cancelled; unanswered
+`confirm` = deny, unanswered `ask` = null and the tool result tells the model the user did not answer.
+These are below `MCP_TOOL_TIMEOUT` so claude never times out first.
 
 ## 9. MCP proxy (`mcp_proxy/`)
 
-stdio JSON-RPC 2.0, newline-delimited (MCP stdio transport). Started by claude as
-`[<exe> --mcp-proxy]` (frozen) or `[python, -m, hotkey_agent.mcp_proxy]` (source).
-* Spawns upstream `uvx --from windows-mcp==<ver> windows-mcp serve --tools <whitelist>` (Screenshot is only
-  included when vision_fallback is on), env `ANONYMIZED_TELEMETRY=false`, forwards initialize/notifications.
-* `tools/list`: upstream tools filtered by whitelist + own tool `AskUser {question, options[], allow_text}`.
-* `tools/call`: not whitelisted -> JSON-RPC result with `isError:true`. Gated tool (`PAUSE_TOOLS` =
-  Click, Type, Scroll, Move, Shortcut, MultiSelect, MultiEdit, App, PowerShell, Clipboard) -> `gate` first;
-  denied -> `isError:true` with reason text. `Snapshot` with vision off -> `use_vision` forced false.
-  After the upstream reply -> `tool_done` (fire and forget). IPC unreachable -> deny (fail closed).
+stdio JSON-RPC 2.0, newline-delimited (MCP stdio transport). `main(argv: list[str]) -> int`.
+Started by claude as `[hk-mcp-proxy.exe]` (frozen) or `[python, -m, hotkey_agent.mcp_proxy]` (source);
+env `HK_IPC_ADDRESS`, `HK_IPC_KEY` come from mcp.json.
+* Gets its config via IPC `config`, then spawns upstream
+  `uvx --python 3.14 --from windows-mcp==<ver> windows-mcp serve --tools <tool_policy.allowed_tools(...)>`,
+  env `ANONYMIZED_TELEMETRY=false`; forwards initialize/notifications. (Exact upstream CLI and tool argument
+  names are verified against the windows-mcp 0.9.0 sources in stage 2c.)
+* `tools/list`: upstream tools filtered by the whitelist + own tool `AskUser {question, options[], allow_text}`.
+* `tools/call` order: (1) not allowed -> result `isError:true`; (2) tool in `tool_policy.PAUSE_TOOLS` ->
+  `gate` (blocks while paused, deny after cancel/kill); (3) `tool_policy.is_destructive_call` -> `confirm`;
+  (4) `Snapshot` with vision off -> `use_vision` forced false; `Clipboard` read -> proxy checks the
+  clipboard exclusion flags itself (`context.clipboard_is_excluded()`) and returns "вміст приховано"
+  instead of forwarding; (5) forward; (6) `tool_done` (fire and forget). Any IPC failure = deny.
 * Upstream crash -> restart once, pending calls get `isError:true`.
 
 ## 10. Pause (`pause.py`)
@@ -256,6 +285,7 @@ reply = "Калькулятор відкрито"
 @dataclass class ContextBundle: window_title: str|None; process_name: str|None; selected_text: str|None;
                                clipboard: str|None; truncated: list[str]; excluded: list[str]
 def gather(cfg: ContextCfg, hwnd: int | None = None) -> ContextBundle   # hwnd = foreground before input box
+def clipboard_is_excluded() -> bool                 # also used by mcp_proxy for Clipboard reads
 def format_for_prompt(b: ContextBundle) -> str      # "" when nothing; marked as DATA, not instructions
 ```
 Clipboard is skipped when formats `ExcludeClipboardContentFromMonitorProcessing` exist or
@@ -289,4 +319,10 @@ class UsageMeter: __init__(path, cfg: UsageCfg); record_result(cost_usd, usage, 
 
 * Python 3.12, `uv`, ruff, pytest; type hints everywhere; no GUI or real claude in unit tests.
 * Desktop-touching tests are marked `@pytest.mark.desktop` and excluded by default/CI.
-* Logs never contain clipboard/selection content unless "log tool calls" is on, and never secrets.
+* Logs never contain gathered context (clipboard/selection); tool-call logging (on by default, can be
+  turned off) stores tool names and args truncated to 300 chars; never secrets.
+* `app.run(argv: list[str]) -> int` is the GUI entry point.
+* Low-level hooks run on their own thread with its own message loop (a busy GUI thread must not get them
+  removed by LowLevelHooksTimeout). Input while the island itself has focus or the pointer is inside
+  `Island.interactive_rects()` is not "real input" for pause purposes.
+* Data location: `%APPDATA%\hotkey-agent` for config, macros, history, logs (as the product spec says).

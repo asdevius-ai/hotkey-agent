@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Sync
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
       - name: Lint
         run: uv run ruff check .
       - name: Tests (headless, fake_claude only)

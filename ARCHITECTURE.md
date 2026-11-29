@@ -62,7 +62,7 @@ hotkey-agent.exe (GUI, PySide6, single instance)
 | `control.py` | app-side IPC handler: gate/confirm/ask/tool_done/config, task binding, kill-switch (§10a) | hard-problems (2c) |
 | `context.py` | active window, selection (UIA / safe copy), clipboard (exclusion flags) | implementer (2c) |
 | `usage_meter.py` | limit meter: real rate-limit data if present, else own stats | implementer (2c) |
-| `win32/` (`api.py`, `hotkeys.py`, `input_hooks.py`, `monitors.py`) | ctypes Win32 | hard-problems (3) |
+| `win32/` (`api.py`, `hotkeys.py`, `input_hooks.py`, `monitors.py`, `window_style.py`) | ctypes Win32 | hard-problems (3) |
 | `autostart.py`, `admin_task.py` | HKCU Run key, Task Scheduler highest privileges | hard-problems (3) |
 | `cdp.py` | optional Chromium CDP (127.0.0.1 only, off by default) | implementer (4) |
 | `updater.py` | GitHub latest release check + SHA256 | implementer (5) |
@@ -384,6 +384,27 @@ when it changes. If utilization is present -> source "subscription" (percent = m
 `set_running(step, model, started_monotonic)`, `set_question(text, options, allow_text)`,
 `set_paused(seconds_left)`, `set_done(short, record_id, offer_macro)`, `set_error(text)`, `hide_animated()`,
 `interactive_rects() -> list[QRect]` (global, for the input-hook ignore list).
+
+## 14a. Win32 layer (implemented, binding)
+
+```python
+# win32/hotkeys.py   (own thread + message loop; on_trigger(name) is called on the hotkey thread)
+parse_hotkey(spec) -> (mods | MOD_NOREPEAT, vk); format_hotkey(mods, vk) -> str
+HotkeyManager(on_trigger).register(name, spec) -> (ok, msg); unregister(name);
+    reregister_all({name: spec}) -> {name: (ok, msg)}; bindings(); stop()
+# win32/input_hooks.py   (own hook thread + dispatcher thread; callbacks run on the dispatcher thread)
+InputHookThread(on_real_input(kind), ignore_point(x, y) -> bool, ignore_keyboard() -> bool, throttle_s=0.15)
+    .start() -> bool; .stop(); .active        # app re-arms (stop+start) at every task start
+# win32/monitors.py   (physical pixels)
+MonitorInfo(handle, rect, work_rect, dpi, scale, primary); foreground_window(); monitor_for_window(hwnd);
+monitor_for_point(x, y); all_monitors(); top_center_position(mon, w_px, h_px, margin_px=12)
+# win32/window_style.py
+set_noactivate(hwnd, on); set_click_through(hwnd, on); set_topmost(hwnd) -> bool; reduce_motion_enabled();
+is_own_process_window(hwnd); force_foreground(hwnd) -> bool
+```
+The app gives the hook thread a thread-safe snapshot of the island's interactive rects (physical px) and
+an "island has focus" flag. Low-level hooks may not see input going to elevated windows when the app is
+not elevated (admin mode solves it).
 
 ## 15. Conventions
 

@@ -148,3 +148,78 @@ def test_tooltip_honest_label(tmp_path):
 @pytest.mark.parametrize("p", [0, 10, 59.9, 60, 75, 89.9])
 def test_color_valid(p):
     assert all(0 <= c <= 255 for c in color_for_percent(p))
+
+
+def test_merge_per_rate_limit_type(tmp_path):
+    m = meter(tmp_path)
+    m.on_rate_limit(
+        {"status": "allowed", "utilization": 0.7, "rateLimitType": "seven_day",
+         "resetsAt": epoch(NOW + timedelta(days=2))},
+        ts=NOW,
+    )
+    m.on_rate_limit(
+        {"status": "allowed", "utilization": 0.2, "rateLimitType": "five_hour",
+         "resetsAt": epoch(NOW + timedelta(hours=2))},
+        ts=NOW + timedelta(minutes=1),
+    )
+    s = m.snapshot(NOW + timedelta(minutes=2))
+    assert s.percent == 70 and s.period == "7 днів"
+    assert {w["name"] for w in s.windows} == {"seven_day", "five_hour"}
+    # the latest event of a type replaces the older one
+    m.on_rate_limit(
+        {"status": "allowed", "utilization": 0.9, "rateLimitType": "five_hour",
+         "resetsAt": epoch(NOW + timedelta(hours=2))},
+        ts=NOW + timedelta(minutes=3),
+    )
+    assert m.snapshot(NOW + timedelta(minutes=4)).percent == 90
+    # a stale type is dropped, the other one survives
+    s = m.snapshot(NOW + timedelta(hours=3))
+    assert s.percent == 70 and [w["name"] for w in s.windows] == ["seven_day"]
+    # persisted per type
+    assert meter(tmp_path).snapshot(NOW + timedelta(hours=3)).percent == 70
+
+
+def test_expired_type_dropped_on_new_event(tmp_path):
+    m = meter(tmp_path)
+    m.on_rate_limit(
+        {"status": "allowed", "utilization": 0.9, "rateLimitType": "five_hour",
+         "resetsAt": epoch(NOW + timedelta(hours=1))}, ts=NOW)
+    later = NOW + timedelta(hours=3)
+    m.on_rate_limit(
+        {"status": "allowed", "utilization": 0.1, "rateLimitType": "seven_day",
+         "resetsAt": epoch(later + timedelta(days=1))}, ts=later)
+    assert list(m._rates) == ["seven_day"]
+
+
+def test_legacy_single_rate_file_loads(tmp_path):
+    (tmp_path / "usage.json").write_text(
+        json.dumps({"stats": [], "rate": {"info": {"status": "allowed", "utilization": 0.4,
+                    "resetsAt": epoch(NOW + timedelta(hours=1))}, "ts": NOW.isoformat()}}),
+        encoding="utf-8")
+    assert meter(tmp_path).snapshot(NOW).percent == 40
+
+
+def test_concurrent_saves_are_safe(tmp_path):
+    import threading
+
+    m = meter(tmp_path)
+    errors = []
+
+    def work(i):
+        try:
+            for _ in range(20):
+                m.record_result(0.01, Usage(), ts=NOW)
+                m.on_rate_limit({"status": "allowed", "utilization": 0.1, "rateLimitType": f"t{i}",
+                                 "resetsAt": epoch(NOW + timedelta(hours=1))}, ts=NOW)
+                m.snapshot(NOW)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors
+    assert not list(tmp_path.glob("*.tmp"))
+    assert len(json.loads((tmp_path / "usage.json").read_text(encoding="utf-8"))["stats"]) == 80

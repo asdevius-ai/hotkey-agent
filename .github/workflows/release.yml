@@ -1,0 +1,93 @@
+name: release
+
+# Tag vX.Y.Z (must equal __version__ in src/hotkey_agent/__init__.py) -> tests, PyInstaller build,
+# Inno Setup installer, portable zip, SHA256SUMS.txt -> GitHub Release. Only the built-in GITHUB_TOKEN
+# is used; no other secrets, no code signing.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+
+      - name: Check tag matches package version
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $m = Select-String -Path src/hotkey_agent/__init__.py -Pattern '^__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw "cannot read __version__" }
+          $version = $m.Matches[0].Groups[1].Value
+          if ($tag -ne "v$version") { throw "tag $tag does not match package version v$version" }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Inno Setup 6 (if missing)
+        shell: pwsh
+        run: |
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build (tests, PyInstaller, smoke checks, installer, zip, checksums)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -RequireInstaller
+
+      - name: Release notes
+        shell: pwsh
+        run: |
+          $sums = (Get-Content -LiteralPath dist/SHA256SUMS.txt -Raw).Trim()
+          $notes = @(
+            "Hotkey Agent $env:APP_VERSION",
+            "",
+            "Files:",
+            "- hotkey-agent-setup-$env:APP_VERSION.exe: installer (Program Files, needs admin rights)",
+            "- hotkey-agent-$env:APP_VERSION-portable.zip: portable build (unzip and run hotkey-agent.exe)",
+            "",
+            "SHA256:",
+            '```',
+            $sums,
+            '```',
+            "",
+            "Check: Get-FileHash .\hotkey-agent-setup-$env:APP_VERSION.exe -Algorithm SHA256",
+            "",
+            "The files are not code-signed, so Windows SmartScreen shows a warning: click ""More info"" -> ""Run anyway""",
+            "(Ukrainian Windows: ""Докладніше"" -> ""Усе одно запустити"").",
+            "",
+            "Requirements: Windows 10/11 x64, Claude Code CLI logged in with a subscription, uv."
+          )
+          [System.IO.File]::WriteAllText("$PWD/dist/release-notes.md", ($notes -join "`n") + "`n", (New-Object System.Text.UTF8Encoding $false))
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(
+            "dist/hotkey-agent-setup-$env:APP_VERSION.exe",
+            "dist/hotkey-agent-$env:APP_VERSION-portable.zip",
+            "dist/SHA256SUMS.txt"
+          )
+          foreach ($f in $files) { if (-not (Test-Path -LiteralPath $f)) { throw "missing $f" } }
+          $extra = @()
+          if ($env:APP_VERSION -match '-') { $extra += '--prerelease' }
+          gh release create $env:GITHUB_REF_NAME @files --title "Hotkey Agent $env:APP_VERSION" --notes-file dist/release-notes.md --verify-tag @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

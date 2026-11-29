@@ -1,0 +1,49 @@
+# Швидкі правила Hotkey Agent (fast_path.toml).
+#
+# Команда, яка повністю збігається з `pattern`, виконується локально, без звернення до Claude.
+# Ці правила перевіряються ПЕРШИМИ, потім вбудовані (гучність, медіа, вікна, "відкрий ...").
+#
+# Формат:
+#   [[rule]]
+#   name    = "Назва"                       # для списку та повідомлень про помилки
+#   pattern = '^...$'                       # регулярний вираз Python; текст перед перевіркою:
+#                                           # без зайвих пробілів, нижній регістр, регістр ігнорується
+#   actions = [{ kind = "...", value = "..." }, ...]
+#   reply   = "Що показати користувачу"     # необов'язково
+#
+# kind: hotkey | launch | url | powershell | volume | media | window
+#   hotkey      "ctrl+shift+esc", "win+d"
+#   launch      "calc.exe", "блокнот" або { target = "code", args = ["C:\\proj"] }
+#   url         лише http / https
+#   powershell  текст скрипту (без вікна, таймаут 30 с)
+#   volume      { op = "set", percent = 30 } (op: up, down, set, mute, unmute, toggle_mute)
+#   media       play_pause | next | prev | stop
+#   window      minimize_all | snap_left | snap_right | maximize | minimize | restore
+#
+# Іменовані групи регулярного виразу підставляються у значення як {назва}:
+#   pattern = '^пошук (?P<q>.+)$'  ->  value = "https://www.google.com/search?q={q}"
+# Некоректне правило пропускається, а помилка показується в налаштуваннях.
+
+[[rule]]
+name = "Калькулятор"
+pattern = '^(відкрий |запусти )?калькулятор$'
+actions = [{ kind = "launch", value = "calc.exe" }]
+reply = "Калькулятор відкрито"
+
+[[rule]]
+name = "Скріншот"
+pattern = '^(зроби )?скріншот$'
+actions = [{ kind = "hotkey", value = "win+shift+s" }]
+reply = "Виділіть область екрана"
+
+[[rule]]
+name = "Мій IP"
+pattern = '^(мій ip|яка моя ip адреса)$'
+actions = [{ kind = "powershell", value = '''(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.PrefixOrigin -ne 'WellKnown' } | Select-Object -First 3 -ExpandProperty IPAddress) -join ', ' ''' }]
+reply = "Ваша IP-адреса"
+
+[[rule]]
+name = "Пошук Google"
+pattern = '^(знайди|пошук) (?P<q>.+)$'
+actions = [{ kind = "url", value = "https://www.google.com/search?q={q}" }]
+reply = "Шукаю: {q}"

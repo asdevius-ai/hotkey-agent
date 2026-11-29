@@ -83,7 +83,7 @@ def _is_system_exe(path: str) -> bool:
     import os
     from pathlib import PureWindowsPath
 
-    root = os.environ.get("SystemRoot", r"C:\Windows")
+    root = os.environ.get("SYSTEMROOT", r"C:\Windows")
     p = PureWindowsPath(path)
     if p.suffix.lower() != ".exe" or not p.is_absolute():
         return False

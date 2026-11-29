@@ -304,3 +304,15 @@ def test_execute_never_raises(monkeypatch):
     ok, msg = actions.execute(Action("nonsense", "x"))  # type: ignore[arg-type]
     assert ok is False
     assert actions.execute(None)[0] is False  # type: ignore[arg-type]
+
+
+def test_wait_action(monkeypatch) -> None:
+    from hotkey_agent import actions as a
+
+    slept = []
+    monkeypatch.setattr(a.time, "sleep", lambda s: slept.append(s))
+    assert a.execute(a.Action("wait", 1.5)) == (True, "")
+    assert slept == [1.5]
+    assert a.execute(a.Action("wait", 99))[0] is False
+    assert a.execute(a.Action("wait", "x"))[0] is False
+    assert a.Action.from_dict({"kind": "wait", "value": 2}).kind == "wait"

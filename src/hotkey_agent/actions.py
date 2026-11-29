@@ -13,6 +13,7 @@ Action.value by kind:
     volume      dict  {"op": "up"|"down"|"set"|"mute"|"unmute"|"toggle_mute", "percent"?: int, "steps"?: int}
     media       str   "play_pause" | "next" | "prev" | "stop"
     window      str   "minimize_all" | "snap_left" | "snap_right" | "maximize" | "minimize" | "restore"
+    wait        float seconds to sleep (0..30), used between replayed macro steps
 """
 
 from __future__ import annotations
@@ -37,8 +38,10 @@ from hotkey_agent.i18n import t
 
 log = logging.getLogger(__name__)
 
-ActionKind = Literal["hotkey", "launch", "url", "powershell", "volume", "media", "window"]
-ACTION_KINDS: tuple[str, ...] = ("hotkey", "launch", "url", "powershell", "volume", "media", "window")
+ActionKind = Literal["hotkey", "launch", "url", "powershell", "volume", "media", "window", "wait"]
+ACTION_KINDS: tuple[str, ...] = (
+    "hotkey", "launch", "url", "powershell", "volume", "media", "window", "wait",
+)
 
 
 @dataclass
@@ -716,7 +719,22 @@ def _do_hotkey(value: Any) -> tuple[bool, str]:
     return True, t("fast.hotkey_sent", keys=str(value).strip())
 
 
+MAX_WAIT_S = 30.0
+
+
+def _do_wait(value: Any) -> tuple[bool, str]:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return False, t("fast.error_bad_value")
+    if not 0 <= seconds <= MAX_WAIT_S:
+        return False, t("fast.error_bad_value")
+    time.sleep(seconds)
+    return True, ""
+
+
 _HANDLERS: dict[str, Callable[[Any], tuple[bool, str]]] = {
+    "wait": _do_wait,
     "hotkey": _do_hotkey,
     "launch": _do_launch,
     "url": _do_url,

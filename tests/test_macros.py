@@ -79,12 +79,27 @@ def test_unreliable_is_prompt(c):
     assert macros.classify([good, c]) == ("prompt", [])
 
 
-def test_observations_ignored():
+def test_trailing_observations_ignored():
     calls = [
+        call("Shortcut", shortcut="win+d"),
         call("Snapshot"), call("WaitFor", condition="x"), call("DisplayInventory"),
         call("Clipboard", mode="get"), call("Process", mode="list"),
-        call("Shortcut", shortcut="win+d"),
     ]
+    assert macros.classify(calls) == ("replay", [Action("hotkey", "win+d")])
+
+
+@pytest.mark.parametrize("obs", [
+    call("Snapshot"), call("WaitFor", condition="x"), call("DisplayInventory"),
+    call("Clipboard", mode="get"), call("Process", mode="list"),
+])
+def test_observation_followed_by_action_is_prompt(obs):
+    assert macros.classify([obs, call("Shortcut", shortcut="win+d")]) == ("prompt", [])
+    assert macros.classify([call("Shortcut", shortcut="ctrl+c"), obs, call("App", mode="launch", name="x")]) == (
+        "prompt", [])
+
+
+def test_failed_observation_does_not_taint():
+    calls = [call("Snapshot", ok=False), call("Shortcut", shortcut="win+d")]
     assert macros.classify(calls) == ("replay", [Action("hotkey", "win+d")])
 
 
@@ -145,6 +160,12 @@ def test_validate_name():
     ("відкрий блокнот", None),
     ("запам'ятай як", None),
     ("запам'ятай як " + "я" * 70, None),
+    ("запам'ятай як звати мого кота: Мурчик", None),
+    ("запам'ятай як " + "я" * 41, None),
+    ("запам'ятай як " + "я" * 40, "я" * 40),
+    ("запам'ятай як раз два три чотири п'ять", "раз два три чотири п'ять"),
+    ("запам'ятай як раз два три чотири п'ять шість", None),
+    ("запам'ятай як мій номер: 5", None),
 ])
 def test_parse_remember_command(text, expected):
     assert macros.parse_remember_command(text) == expected
@@ -266,8 +287,8 @@ def test_replay_success_runs_in_order():
         return True, ""
 
     m = mk()
-    ok, msg = macros.replay(m, fake)
-    assert ok is True and "Ранок" in msg
+    r = macros.replay(m, fake)
+    assert r.ok is True and "Ранок" in r.message and r.steps_done == 3 and r.stopped is False
     assert seen == m.actions
 
 
@@ -278,21 +299,72 @@ def test_replay_stops_at_first_failure():
         seen.append(a.kind)
         return (a.kind != "wait"), "boom"
 
-    ok, msg = macros.replay(mk(), fake)
-    assert (ok, msg) == (False, "boom")
+    r = macros.replay(mk(), fake)
+    assert (r.ok, r.message, r.steps_done, r.stopped) == (False, "boom", 1, False)
     assert seen == ["launch", "wait"]
+
+
+def test_replay_first_step_failure_has_zero_steps_done():
+    r = macros.replay(mk(), lambda a: (False, "no"))
+    assert (r.ok, r.steps_done) == (False, 0)
 
 
 def test_replay_exception_is_failure():
     def fake(a):
         raise RuntimeError("x")
 
-    ok, _ = macros.replay(mk(), fake)
-    assert ok is False
+    r = macros.replay(mk(), fake)
+    assert r.ok is False and r.steps_done == 1 and r.message  # a raising step may have had effects
 
 
 def test_replay_prompt_executes_nothing():
     def fake(a):
         raise AssertionError("must not run")
 
-    assert macros.replay(mk(kind="prompt", acts=[Action("hotkey", "win+d")]), fake) == (False, "prompt")
+    r = macros.replay(mk(kind="prompt", acts=[Action("hotkey", "win+d")]), fake)
+    assert r.ok is False and r.steps_done == 0 and r.message != "prompt" and r.message
+
+
+def test_replay_should_stop_checked_before_each_step():
+    seen = []
+    stop = {"now": False}
+
+    def fake(a):
+        seen.append(a.kind)
+        if a.kind == "wait":
+            stop["now"] = True
+        return True, ""
+
+    r = macros.replay(mk(), fake, should_stop=lambda: stop["now"])
+    assert seen == ["launch", "wait"]
+    assert (r.ok, r.steps_done, r.stopped) == (False, 2, True)
+    assert r.message == macros.t("error.killed")
+
+
+def test_replay_stopped_before_first_step():
+    r = macros.replay(mk(), lambda a: pytest.fail("must not run"), should_stop=lambda: True)
+    assert (r.ok, r.steps_done, r.stopped) == (False, 0, True)
+
+
+def test_store_read_failure_does_not_overwrite(tmp_path, monkeypatch):
+    p = tmp_path / "m.toml"
+    s = MacroStore(p)
+    s.save(mk("Один"))
+    original = p.read_bytes()
+
+    def boom(self):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(type(p), "read_bytes", boom)
+    assert s.list() == [] and s.get("Один") is None
+    with pytest.raises(OSError):
+        s.save(mk("Два"))
+    with pytest.raises(OSError):
+        s.delete("Один")
+    with pytest.raises(OSError):
+        s.record_use("Один")
+    with pytest.raises(OSError):
+        s.rename("Один", "Три")
+    monkeypatch.undo()
+    assert p.read_bytes() == original
+    assert [m.name for m in s.list()] == ["Один"]

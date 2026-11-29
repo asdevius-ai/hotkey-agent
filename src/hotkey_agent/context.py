@@ -56,6 +56,18 @@ TERMINAL_CLASSES = frozenset(
     {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "PuTTY", "VirtualConsoleClass"}
 )
 
+# Windows whose process is a terminal, IDE with an embedded terminal or a remote/VM client: Ctrl+C there
+# would interrupt a program or go to another machine, so the Ctrl+C selection fallback is never used.
+TERMINAL_PROCESSES = frozenset(
+    name.casefold()
+    for name in (
+        "WindowsTerminal.exe", "OpenConsole.exe", "Code.exe", "idea64.exe", "pycharm64.exe", "mstsc.exe",
+        "vmware.exe", "vmconnect.exe", "VirtualBoxVM.exe", "wezterm-gui.exe", "alacritty.exe",
+        "mintty.exe", "Tabby.exe", "putty.exe",
+    )
+)
+HWND_MESSAGE = -3
+
 OPEN_RETRIES = 10
 OPEN_RETRY_DELAY_S = 0.02
 UIA_BUDGET_S = 0.3
@@ -94,6 +106,9 @@ def _api() -> SimpleNamespace:
         fn.restype = res
         fn.argtypes = list(args)
 
+    sig(u.CreateWindowExW, H, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, H, H, H, H)
+    sig(u.DestroyWindow, wintypes.BOOL, H)
     sig(u.OpenClipboard, wintypes.BOOL, H)
     sig(u.CloseClipboard, wintypes.BOOL)
     sig(u.EmptyClipboard, wintypes.BOOL)
@@ -177,21 +192,44 @@ def _bring_to_foreground(hwnd: int) -> bool:
 # ---- clipboard backend ---------------------------------------------------------------------------
 
 
+def _create_owner_window() -> int | None:
+    """A hidden message-only window used as clipboard owner (a NULL owner cannot SetClipboardData
+    reliably after EmptyClipboard). Created and destroyed on the calling thread."""
+    h = _api().u.CreateWindowExW(
+        0, "STATIC", None, 0, 0, 0, 0, 0, ctypes.c_void_p(HWND_MESSAGE), None, None, None
+    )
+    return int(h) if h else None
+
+
+def _destroy_window(hwnd: int) -> None:
+    _api().u.DestroyWindow(hwnd)
+
+
 @contextlib.contextmanager
 def _open_clipboard_session() -> Iterator[None]:
     """Open the clipboard (with retries) and always close it. Raises ClipboardError."""
     u = _api().u
-    for _ in range(OPEN_RETRIES):
-        if u.OpenClipboard(None):
-            break
-        time.sleep(OPEN_RETRY_DELAY_S)
-    else:
-        raise ClipboardError("OpenClipboard failed")
+    owner: int | None = None
     try:
-        yield
+        owner = _create_owner_window()
+    except Exception as e:
+        log.debug("clipboard owner window failed (%s)", type(e).__name__)
+    try:
+        for _ in range(OPEN_RETRIES):
+            if u.OpenClipboard(owner):
+                break
+            time.sleep(OPEN_RETRY_DELAY_S)
+        else:
+            raise ClipboardError("OpenClipboard failed")
+        try:
+            yield
+        finally:
+            with contextlib.suppress(Exception):
+                u.CloseClipboard()
     finally:
-        with contextlib.suppress(Exception):
-            u.CloseClipboard()
+        if owner:
+            with contextlib.suppress(Exception):
+                _destroy_window(owner)
 
 
 def _clipboard_sequence() -> int:
@@ -313,6 +351,14 @@ def read_clipboard_text() -> str | None:
 # ---- selected text -------------------------------------------------------------------------------
 
 
+def _is_own_element(el: Any) -> bool:
+    """True when the UIA element belongs to this process (our own windows are never read)."""
+    try:
+        return int(el.CurrentProcessId) == os.getpid()
+    except Exception:
+        return True  # cannot tell: do not read
+
+
 def _uia_selected_blocking(max_chars: int) -> str | None:
     import comtypes
     import comtypes.client
@@ -327,7 +373,7 @@ def _uia_selected_blocking(max_chars: int) -> str | None:
             clsctx=comtypes.CLSCTX_INPROC_SERVER,
         )
         el = auto.GetFocusedElement()
-        if el is None or el.CurrentIsPassword:
+        if el is None or el.CurrentIsPassword or _is_own_element(el):
             return None
         pattern = el.GetCurrentPattern(UIA_TEXT_PATTERN_ID)
         if not pattern:
@@ -390,8 +436,12 @@ def _snapshot_clipboard() -> list[tuple[int, bytes]] | None:
 
 
 def _is_terminal(hwnd: int) -> bool:
+    """Terminal / IDE / remote-desktop / VM window, by class or by process name; unknown counts as yes."""
     try:
-        return _window_class(hwnd) in TERMINAL_CLASSES
+        if _window_class(hwnd) in TERMINAL_CLASSES:
+            return True
+        name = _process_image_name(_window_pid(hwnd))
+        return name is None or name.casefold() in TERMINAL_PROCESSES
     except Exception:
         return True  # unknown window: do not risk sending Ctrl+C
 

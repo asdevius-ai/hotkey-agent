@@ -110,10 +110,15 @@ def _build_launch(m: re.Match[str], orig: str) -> tuple[list[Action], str] | Non
     return [Action("launch", app)], t("fast.opened_app", name=app)
 
 
+# A bare "name.tld" is a URL only when the last label is a well-known TLD (so "readme.md",
+# "report.pptx", "index.html", "data.json" are files, not sites). "www." or an http(s) scheme is explicit.
+_COMMON_TLDS = frozenset(
+    {"com", "org", "net", "ua", "io", "dev", "app", "ai", "gov", "edu", "info", "me", "tv", "co", "eu", "de", "uk", "pl", "us"}
+)
 _FILE_EXTENSIONS = frozenset(
     {"exe", "msi", "bat", "cmd", "lnk", "txt", "py", "dll", "ps1", "js", "sys", "pdf", "doc", "docx", "xls", "xlsx", "png", "jpg", "zip", "rar", "log", "ini"}
 )
-_BARE_DOMAIN_RE = re.compile(r"^(?:www\.)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,24})(?::\d+)?(?:[/?#]\S*)?$", re.I)
+_BARE_DOMAIN_RE = re.compile(r"^(www\.)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,24})(?::\d+)?(?:[/?#]\S*)?$", re.I)
 
 
 def _as_url(text: str) -> str | None:
@@ -122,7 +127,12 @@ def _as_url(text: str) -> str | None:
     if re.match(r"^https?://", s, re.IGNORECASE):
         return actions.validate_url(s)
     m = _BARE_DOMAIN_RE.match(s)
-    if not m or m.group(1).casefold() in _FILE_EXTENSIONS:
+    if not m:
+        return None
+    tld = m.group(2).casefold()
+    if tld in _FILE_EXTENSIONS:
+        return None
+    if not m.group(1) and tld not in _COMMON_TLDS:
         return None
     return actions.validate_url("https://" + s)
 
@@ -137,12 +147,12 @@ def _rx(pattern: str) -> re.Pattern[str]:
 _BUILTIN_RULES: list[_Builtin] = [
     _Builtin(
         "volume_up",
-        _rx(r"(?:зроби )?(?:гучніше|голосніше|(?:додай|збільш(?:и)?|підніми) (?:гучність|звук))"),
+        _rx(r"(?:зроби )?(?:гучніше|голосніше|(?:додай|збільш(?:и)?|підніми|прибав(?:и)?) (?:гучність|звук))"),
         _static([("volume", {"op": "up"})], "fast.volume_up"),
     ),
     _Builtin(
         "volume_down",
-        _rx(r"(?:зроби )?(?:тихіше|тише|(?:зменш(?:и)?|зніж(?:и)?|убав(?:и)?|прибав(?:и)?) (?:гучність|звук))"),
+        _rx(r"(?:зроби )?(?:тихіше|тише|(?:зменш(?:и)?|зніж(?:и)?|убав(?:и)?) (?:гучність|звук))"),
         _static([("volume", {"op": "down"})], "fast.volume_down"),
     ),
     _Builtin(
@@ -162,15 +172,13 @@ _BUILTIN_RULES: list[_Builtin] = [
     ),
     _Builtin(
         "play_pause",
-        _rx(
-            r"(?:пауза|постав на паузу|pause|play|play ?/ ?pause|play pause|"
-            r"продовжи(?:ти)?(?: відтворення)?|продовж відтворення|відтвори|відновити відтворення)"
-        ),
+        # No bare "продовжи": that is a natural follow-up meant for Claude, not a media key.
+        _rx(r"(?:пауза|постав на паузу|pause|play|play ?/ ?pause|play pause|відтвори|відновити відтворення)"),
         _static([("media", "play_pause")], "fast.media_play_pause"),
     ),
     _Builtin(
         "media_stop",
-        _rx(r"(?:стоп|stop|зупини відтворення)"),
+        _rx(r"(?:зупини відтворення)"),  # no bare "стоп"/"stop": a follow-up meant for Claude
         _static([("media", "stop")], "fast.media_stop"),
     ),
     _Builtin(
@@ -221,25 +229,59 @@ _BUILTIN_RULES: list[_Builtin] = [
 # ----------------------------------------------------------------------------------------------
 
 
+MAX_USER_INPUT = 500  # longer commands skip user regexes (ReDoS guard); they go to Claude
+
+_PLACEHOLDER_RE = re.compile(r"\{(\w+)\}")
+# PowerShell treats these four as single quotes, so each one must be doubled inside a '...' literal.
+_PS_QUOTES = "'‘’‚‛"
+
+
+def ps_quote(value: str) -> str:
+    """A PowerShell single-quoted string literal for `value` (never interpreted as code)."""
+    out = "".join(ch * 2 if ch in _PS_QUOTES else ch for ch in value)
+    return "'" + out.replace("\r", " ").replace("\n", " ") + "'"
+
+
 @dataclass
 class _UserRule:
     name: str
     regex: re.Pattern[str]
     actions: list[tuple[str, Any]]
     reply: str = ""
+    allow_multi: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
 
 
-def _subst(value: Any, groups: dict[str, str], *, encode: bool = False) -> Any:
+def _subst(value: Any, groups: dict[str, str], mode: str = "raw") -> Any:
+    """Single-pass `{group}` substitution. mode: raw | url (percent-encoded) | ps (PowerShell literal)."""
     if isinstance(value, str):
-        for key, val in groups.items():
-            value = value.replace("{" + key + "}", quote(val, safe="") if encode else val)
-        return value
+
+        def repl(m: re.Match[str]) -> str:
+            val = groups.get(m.group(1))
+            if val is None:
+                return m.group(0)
+            if mode == "url":
+                return quote(val, safe="")
+            if mode == "ps":
+                return ps_quote(val)
+            return val
+
+        return _PLACEHOLDER_RE.sub(repl, value)
     if isinstance(value, dict):
-        return {k: _subst(v, groups, encode=encode) for k, v in value.items()}
+        return {k: _subst(v, groups, mode) for k, v in value.items()}
     if isinstance(value, list):
-        return [_subst(v, groups, encode=encode) for v in value]
+        return [_subst(v, groups, mode) for v in value]
     return value
+
+
+def _group_values(m: re.Match[str], collapsed: str, folded: str) -> dict[str, str]:
+    """Named group values, sliced from the original-case text when casefolding kept the length."""
+    source = collapsed if len(collapsed) == len(folded) else folded
+    return {
+        name: source[m.start(name) : m.end(name)]
+        for name in m.re.groupindex
+        if m.start(name) != -1
+    }
 
 
 def _parse_user_rules(raw: dict[str, Any], errors: list[str]) -> list[_UserRule]:
@@ -282,7 +324,12 @@ def _parse_user_rules(raw: dict[str, Any], errors: list[str]) -> list[_UserRule]
         if bad:
             continue
         reply = item.get("reply")
-        out.append(_UserRule(name, regex, parsed, str(reply) if reply is not None else ""))
+        out.append(
+            _UserRule(
+                name, regex, parsed, str(reply) if reply is not None else "",
+                allow_multi=item.get("allow_multi") is True,
+            )
+        )
     return out
 
 
@@ -291,7 +338,13 @@ def _parse_user_rules(raw: dict[str, Any], errors: list[str]) -> list[_UserRule]
 # ----------------------------------------------------------------------------------------------
 
 
+_MODES = {"url": "url", "powershell": "ps"}
+
+
 class FastPath:
+    """Rule matcher. `match()` is CPU-bound regex work and must be called from a worker thread,
+    never the GUI thread (user regexes are precompiled and input is capped at MAX_USER_INPUT)."""
+
     def __init__(self, rules_path: Path) -> None:
         self.rules_path = Path(rules_path)
         self.errors: list[str] = []
@@ -322,17 +375,20 @@ class FastPath:
         if not isinstance(text, str) or not text.strip():
             return None
         collapsed = _collapse(text)
-        folded = collapsed.casefold()
-        for rule in self._user_rules:
-            m = rule.regex.fullmatch(folded)
-            if m is None:
-                continue
-            groups = {k: v for k, v in m.groupdict().items() if v is not None}
-            acts = [
-                Action(kind, _subst(value, groups, encode=(kind == "url")))  # type: ignore[arg-type]
-                for kind, value in rule.actions
-            ]
-            return FastMatch(rule.name, acts, _subst(rule.reply, groups) if rule.reply else rule.name)
+        if len(collapsed) <= MAX_USER_INPUT:
+            folded = collapsed.casefold()
+            for rule in self._user_rules:
+                m = rule.regex.fullmatch(folded)
+                if m is None:
+                    continue
+                if not rule.allow_multi and _multi_intent(folded):
+                    continue
+                groups = _group_values(m, collapsed, folded)
+                acts = [
+                    Action(kind, _subst(value, groups, _MODES.get(kind, "raw")))  # type: ignore[arg-type]
+                    for kind, value in rule.actions
+                ]
+                return FastMatch(rule.name, acts, _subst(rule.reply, groups) if rule.reply else rule.name)
 
         orig, folded = _prepare(text)
         if not folded or len(orig) != len(folded):

@@ -39,7 +39,11 @@ def kv(m):
         ("без звуку", [("volume", {"op": "mute"})]),
         ("увімкни звук", [("volume", {"op": "unmute"})]),
         ("пауза", [("media", "play_pause")]),
-        ("продовжити відтворення", [("media", "play_pause")]),
+        ("прибав звук", [("volume", {"op": "up"})]),
+        ("прибав гучність", [("volume", {"op": "up"})]),
+        ("убав звук", [("volume", {"op": "down"})]),
+        ("відкрий www.example.org", [("url", "https://www.example.org")]),
+        ("відкрий example.ua/path?a=1", [("url", "https://example.ua/path?a=1")]),
         ("play", [("media", "play_pause")]),
         ("наступний трек", [("media", "next")]),
         ("попередній трек", [("media", "prev")]),
@@ -71,6 +75,16 @@ def test_builtin_rules(fp, text, expected):
         "відкрий невідомуапку",  # unknown -> LLM
         "відкрий calc.exe",  # file name, not a domain, and not a known alias here
         "гучніше і відкрий блокнот",
+        "продовжи",
+        "продовжити відтворення",
+        "стоп",
+        "stop",
+        "відкрий readme.md",
+        "відкрий report.pptx",
+        "відкрий notes.csv",
+        "відкрий index.html",
+        "відкрий data.json",
+        "відкрий foo.xyz",
         "напиши листа",
         "",
         "   ",
@@ -192,6 +206,96 @@ def test_ensure_user_rules_file(tmp_path, monkeypatch):
     assert fp.match("скріншот").actions[0].value == "win+shift+s"
     assert fp.match("відкрий калькулятор").actions[0].value == "calc.exe"
     assert fp.match("мій ip").actions[0].kind == "powershell"
-    assert fp.match("знайди кіт").actions[0].kind == "url"
+    assert fp.match("загугли кіт").actions[0].kind == "url"
+    assert fp.match("знайди файл звіт.docx у документах і відкрий його") is None
+    assert fp.match("знайди кіт") is None
     dest.write_text("# mine\n", encoding="utf-8")
     assert fast_path.ensure_user_rules_file().read_text(encoding="utf-8") == "# mine\n"
+
+
+def test_user_rules_reject_multi_intent_unless_allowed(tmp_path):
+    p = write_rules(
+        tmp_path / "r.toml",
+        """
+[[rule]]
+name = "strict"
+pattern = '^загугли (?P<q>.+)$'
+actions = [{ kind = "url", value = "https://g.example/?q={q}" }]
+
+[[rule]]
+name = "multi"
+pattern = '^зроби (?P<q>.+)$'
+actions = [{ kind = "media", value = "next" }]
+allow_multi = true
+""",
+    )
+    fp = FastPath(p)
+    assert fp.match("загугли кіт").rule_name == "strict"
+    assert fp.match("загугли кіт і відкрий блокнот") is None
+    assert fp.match("загугли кіт, потім пес") is None
+    assert fp.match("зроби це і те").rule_name == "multi"
+
+
+def _group_rules(tmp_path):
+    return FastPath(
+        write_rules(
+            tmp_path / "r.toml",
+            """
+[[rule]]
+name = "say"
+pattern = '^скажи (?P<q>.+)$'
+actions = [{ kind = "powershell", value = "Write-Output {q}" }, { kind = "url", value = "https://g.example/?q={q}" }]
+reply = "Кажу {q}"
+""",
+        )
+    )
+
+
+def test_group_values_keep_original_case_and_ps_quoting(tmp_path):
+    fp = _group_rules(tmp_path)
+    m = fp.match("Скажи Пам'ять Київ")
+    assert m.actions[0].value == "Write-Output 'Пам''ять Київ'"
+    assert m.actions[1].value == "https://g.example/?q=%D0%9F%D0%B0%D0%BC%27%D1%8F%D1%82%D1%8C%20%D0%9A%D0%B8%D1%97%D0%B2"
+    assert m.reply == "Кажу Пам'ять Київ"
+    # typographic apostrophes also terminate PowerShell strings: doubled as well
+    m = fp.match("скажи пам’ять")
+    assert m.actions[0].value == "Write-Output 'пам’’ять'"
+
+
+def test_ps_group_cannot_inject_code(tmp_path):
+    fp = _group_rules(tmp_path)
+    m = fp.match("скажи x' ; Remove-Item x")  # multi-intent (';') is refused
+    assert m is None
+    m = fp.match("скажи x Remove-Item x $(calc) `n")
+    assert m.actions[0].value == "Write-Output 'x Remove-Item x $(calc) `n'"
+    m = fp.match("скажи a'b")
+    assert m.actions[0].value == "Write-Output 'a''b'"
+    assert fast_path.ps_quote("; Remove-Item x") == "'; Remove-Item x'"
+
+
+def test_ps_group_injection_allowed_multi(tmp_path):
+    fp = FastPath(
+        write_rules(
+            tmp_path / "r.toml",
+            """
+[[rule]]
+name = "say"
+pattern = '^скажи (?P<q>.+)$'
+actions = [{ kind = "powershell", value = "Write-Output {q}" }]
+allow_multi = true
+""",
+        )
+    )
+    m = fp.match("скажи '; Remove-Item x")
+    assert m.actions[0].value == "Write-Output '''; Remove-Item x'"
+
+
+def test_substitution_is_single_pass(tmp_path):
+    fp = _group_rules(tmp_path)
+    assert fp.match("скажи {q}").actions[0].value == "Write-Output '{q}'"
+
+
+def test_long_input_skips_user_rules(tmp_path):
+    fp = _group_rules(tmp_path)
+    assert fp.match("скажи " + "а" * 100) is not None
+    assert fp.match("скажи " + "а" * 600) is None

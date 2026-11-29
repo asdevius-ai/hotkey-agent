@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -198,6 +199,93 @@ def test_terminal_skips_copy_fallback(clip, win, keys, monkeypatch):
         b = ctx.gather(ContextCfg(clipboard=False))
         assert b.selected_text is None
     assert keys == []
+
+
+@pytest.mark.parametrize("proc", sorted(ctx.TERMINAL_PROCESSES))
+def test_terminal_process_names_skip_copy_fallback(clip, win, keys, monkeypatch, proc):
+    monkeypatch.setattr(ctx, "_uia_selected_text", lambda *a: None)
+    monkeypatch.setattr(ctx, "_process_image_name", lambda pid: proc.upper())  # case-insensitive
+    b = ctx.gather(ContextCfg(clipboard=False))
+    assert b.selected_text is None
+    assert keys == []
+
+
+def test_process_names_cover_required_list():
+    required = {"windowsterminal.exe", "openconsole.exe", "code.exe", "idea64.exe", "pycharm64.exe",
+                "mstsc.exe", "vmware.exe", "vmconnect.exe", "virtualboxvm.exe", "wezterm-gui.exe",
+                "alacritty.exe", "mintty.exe", "tabby.exe", "putty.exe"}
+    assert required <= ctx.TERMINAL_PROCESSES
+
+
+def test_unknown_process_name_skips_copy_fallback(clip, win, keys, monkeypatch):
+    monkeypatch.setattr(ctx, "_uia_selected_text", lambda *a: None)
+    monkeypatch.setattr(ctx, "_process_image_name", lambda pid: None)
+    assert ctx.gather(ContextCfg(clipboard=False)).selected_text is None
+    assert keys == []
+
+
+def test_uia_ignores_own_process_elements():
+    own = SimpleNamespace(CurrentProcessId=os.getpid())
+    other = SimpleNamespace(CurrentProcessId=os.getpid() + 1)
+    assert ctx._is_own_element(own) is True
+    assert ctx._is_own_element(other) is False
+    assert ctx._is_own_element(SimpleNamespace()) is True  # unknown: do not read
+
+
+def test_clipboard_session_uses_hidden_owner_window(monkeypatch):
+    calls = []
+
+    class U:
+        def OpenClipboard(self, owner):
+            calls.append(("open", owner))
+            return True
+
+        def CloseClipboard(self):
+            calls.append(("close",))
+
+    monkeypatch.setattr(ctx, "_api", lambda: SimpleNamespace(u=U(), k=None))
+    monkeypatch.setattr(ctx, "_create_owner_window", lambda: 777)
+    monkeypatch.setattr(ctx, "_destroy_window", lambda h: calls.append(("destroy", h)))
+    with ctx._open_clipboard_session():
+        calls.append(("body",))
+    assert calls == [("open", 777), ("body",), ("close",), ("destroy", 777)]
+
+
+def test_clipboard_session_destroys_window_when_open_fails(monkeypatch):
+    destroyed = []
+
+    class U:
+        def OpenClipboard(self, owner):
+            return False
+
+    monkeypatch.setattr(ctx, "_api", lambda: SimpleNamespace(u=U(), k=None))
+    monkeypatch.setattr(ctx, "_create_owner_window", lambda: 5)
+    monkeypatch.setattr(ctx, "_destroy_window", destroyed.append)
+    monkeypatch.setattr(ctx.time, "sleep", lambda s: None)
+    with pytest.raises(ctx.ClipboardError), ctx._open_clipboard_session():
+        pass
+    assert destroyed == [5]
+
+
+def test_clipboard_session_without_owner_window_still_opens(monkeypatch):
+    seen = []
+
+    class U:
+        def OpenClipboard(self, owner):
+            seen.append(owner)
+            return True
+
+        def CloseClipboard(self):
+            pass
+
+    def no_window():
+        raise OSError
+
+    monkeypatch.setattr(ctx, "_api", lambda: SimpleNamespace(u=U(), k=None))
+    monkeypatch.setattr(ctx, "_create_owner_window", no_window)
+    with ctx._open_clipboard_session():
+        pass
+    assert seen == [None]
 
 
 def test_copy_fallback_restores_clipboard(clip, win, keys, monkeypatch):

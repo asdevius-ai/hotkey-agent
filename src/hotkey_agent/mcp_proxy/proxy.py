@@ -1,0 +1,659 @@
+"""MCP stdio proxy between claude (client) and Windows-MCP (upstream), ARCHITECTURE.md §9.
+
+Transport: JSON-RPC 2.0, one UTF-8 JSON object per `\\n`-terminated line on stdin/stdout (binary mode).
+Nothing but protocol messages is ever written to stdout (`sys.stdout` is pointed at stderr).
+
+`tools/call` order (fail closed at every step, denials are normal results with `isError: true`):
+  1. not in the allowed set -> deny            2. PAUSE_TOOLS -> IPC `gate`
+  3. destructive -> IPC `confirm`, then `gate` again (a pause/cancel may have started meanwhile)
+  4. strip STRIP_ARGS, Snapshot `use_vision=false` unless vision; Clipboard read of an excluded
+     clipboard -> "hidden" result without forwarding
+  5. forward to upstream                       6. IPC `tool_done` (fire and forget, own thread)
+`AskUser` is answered locally via IPC `ask`.
+
+Only `tools` (and `logging`) capabilities are exposed; other MCP features of the upstream are not proxied
+(nothing else goes through the gate). Upstream crash: pending calls get isError, the upstream is
+restarted once (re-initialized with the client's params); after a second failure every call is isError.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import tomllib
+import uuid
+from typing import Any, BinaryIO
+
+from hotkey_agent import __version__, paths, tool_policy
+from hotkey_agent.config import LoggingCfg
+from hotkey_agent.i18n import t
+from hotkey_agent.ipc import ENV_ADDRESS, ENV_KEY, IpcError, ipc_request, op_timeout
+from hotkey_agent.mcp_proxy.upstream import Upstream, UpstreamError, upstream_env
+
+log = logging.getLogger(__name__)
+
+SERVER_NAME = tool_policy.MCP_SERVER_NAME
+ASK_USER = tool_policy.ASK_USER_TOOL
+DEFAULT_PROTOCOL = "2025-06-18"
+UPSTREAM_PYTHON = "3.14"
+
+ENV_TEST_MODE = "HK_TEST_MODE"
+ENV_UPSTREAM_COMMAND = "HK_UPSTREAM_COMMAND"           # JSON list, honoured only with HK_TEST_MODE=1
+ENV_TEST_CLIPBOARD_EXCLUDED = "HK_TEST_CLIPBOARD_EXCLUDED"  # "1"/"0", honoured only with HK_TEST_MODE=1
+
+MAX_SPAWNS = 2               # initial start + one restart
+INIT_TIMEOUT = 170.0         # first uvx run downloads Python 3.14 (claude's MCP_TIMEOUT is 180 s)
+LIST_TIMEOUT = 60.0
+CALL_BUDGET = 880.0          # whole tools/call incl. gate/confirm; claude's MCP_TOOL_TIMEOUT is 900 s
+MIN_FORWARD_TIMEOUT = 30.0
+CONFIG_ATTEMPTS = 3
+SUMMARY_ARGS_MAX = 300
+
+_VERSION_RE = re.compile(r"\d+(\.\d+){1,3}")
+_FORWARD_NOTIFICATIONS = frozenset({
+    "notifications/tools/list_changed", "notifications/message", "notifications/progress",
+})
+
+
+# ---- strings -------------------------------------------------------------------------------------
+
+# Ukrainian fallbacks for i18n keys that may not exist yet in uk.py (t() returns the key when missing).
+_FALLBACK: dict[str, str] = {
+    "proxy.denied.paused": "Пауза: користувач втрутився і не відновив виконання. Дію не виконано.",
+    "proxy.denied.cancelled": "Скасовано користувачем. Дію не виконано, зупинись.",
+    "proxy.denied.killed": "Зупинено аварійною клавішею. Дію не виконано, зупинись.",
+    "proxy.denied.no_task": "Немає активного завдання. Дію не виконано.",
+    "proxy.denied.not_confirmed": "Дію не підтверджено користувачем. Не повторюй її без нового дозволу.",
+    "proxy.denied.ipc": "Немає зв'язку з програмою Hotkey Agent. Дію не виконано.",
+    "proxy.denied.generic": "Дію заборонено. Її не виконано.",
+    "proxy.invalid_args": "Неправильні аргументи для інструмента {tool}.",
+    "proxy.upstream_crashed": "Windows-MCP аварійно завершився під час дії. Результат невідомий.",
+    "proxy.upstream_error": "Помилка Windows-MCP: {message}",
+    "proxy.clipboard_hidden": "Вміст буфера приховано (позначено як конфіденційний)",
+    "proxy.ask.no_answer": "Користувач не відповів",
+    "proxy.ask.description": (
+        "Запитати користувача і дочекатися відповіді. Використовуй, коли бракує даних або треба "
+        "вибрати один із варіантів. Повертає відповідь користувача текстом."
+    ),
+    "proxy.ask.question": "Коротке запитання українською",
+    "proxy.ask.options": "Варіанти відповіді (кнопки), можна не вказувати",
+    "proxy.ask.allow_text": "Чи можна відповісти власним текстом",
+}
+
+
+def tr(key: str, **kwargs: Any) -> str:
+    text = t(key, **kwargs)
+    if text != key:
+        return text
+    template = _FALLBACK.get(key, key)
+    try:
+        return template.format(**kwargs) if kwargs else template
+    except (KeyError, IndexError, ValueError):
+        return template
+
+
+_DENY_KEYS = {
+    "paused_timeout": "proxy.denied.paused",
+    "cancelled": "proxy.denied.cancelled",
+    "killed": "proxy.denied.killed",
+    "no_task": "proxy.denied.no_task",
+    "task_changed": "proxy.denied.cancelled",
+}
+
+
+def deny_text(tool: str, reason: str) -> str:
+    if reason == "not_allowed":
+        return t("error.tool_denied", tool=tool)
+    if reason == "ipc":
+        return tr("proxy.denied.ipc")
+    if reason == "not_confirmed":
+        return tr("proxy.denied.not_confirmed")
+    return tr(_DENY_KEYS.get(reason, "proxy.denied.generic"))
+
+
+_STEP_KEYS = {
+    "Click": "step.click", "Type": "step.type", "Scroll": "step.scroll", "Move": "step.move",
+    "Wait": "step.wait", "WaitFor": "step.waitfor", "Snapshot": "step.snapshot",
+    "Screenshot": "step.screenshot", "PowerShell": "step.powershell", "Clipboard": "step.clipboard",
+    "Process": "step.process", "MultiSelect": "step.multiselect", "MultiEdit": "step.multiedit",
+    "DisplayInventory": "step.display",
+}
+
+
+def describe(tool: str, args: dict) -> str:
+    """Short human-readable Ukrainian description of a call (no argument values except names)."""
+    if tool == "Shortcut":
+        return t("step.shortcut", keys=str(args.get("shortcut") or "")[:60])
+    if tool == "App":
+        mode = str(args.get("mode") or "launch").lower()
+        name = str(args.get("name") or args.get("executable") or "")[:80]
+        if mode == "switch":
+            return t("step.app_switch", name=name)
+        if mode == "resize":
+            return t("step.app_resize")
+        return t("step.app_launch", name=name)
+    key = _STEP_KEYS.get(tool)
+    return t(key) if key else t("step.generic", tool=tool)
+
+
+def confirm_summary(tool: str, args: dict) -> str:
+    """Text for the island's confirm prompt: tool + human text, then the full command / the arguments."""
+    head = f"{tool}: {describe(tool, args)}"
+    if tool == "PowerShell":
+        scripts = [str(args[k]) for k in ("command", "script", "code", "cmd") if isinstance(args.get(k), str)]
+        if scripts:
+            return head + "\n" + "\n".join(scripts)
+    try:
+        detail = json.dumps(args, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        detail = str(args)
+    if len(detail) > SUMMARY_ARGS_MAX:
+        detail = detail[:SUMMARY_ARGS_MAX] + "..."
+    return head + "\n" + detail
+
+
+def ask_user_spec() -> dict:
+    return {
+        "name": ASK_USER,
+        "description": tr("proxy.ask.description"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": tr("proxy.ask.question")},
+                "options": {"type": "array", "items": {"type": "string"},
+                            "description": tr("proxy.ask.options")},
+                "allow_text": {"type": "boolean", "description": tr("proxy.ask.allow_text")},
+            },
+            "required": ["question"],
+        },
+    }
+
+
+def text_result(text: str, is_error: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def sanitize_args(tool: str, args: dict, vision: bool) -> dict:
+    out = {k: v for k, v in args.items() if k not in tool_policy.STRIP_ARGS.get(tool, ())}
+    if tool == "Snapshot" and not vision:
+        out["use_vision"] = False
+    return out
+
+
+def is_clipboard_read(tool: str, args: dict) -> bool:
+    return tool == "Clipboard" and str(args.get("mode") or "get").strip().lower() != "set"
+
+
+# ---- config / upstream command ---------------------------------------------------------------------
+
+
+def parse_remote_config(reply: dict) -> dict | None:
+    """Validate the IPC `config` reply; None if unusable."""
+    wl = reply.get("whitelist")
+    uvx = reply.get("uvx")
+    ver = reply.get("windows_mcp_version")
+    if not (isinstance(wl, list) and all(isinstance(x, str) for x in wl)):
+        return None
+    if not (isinstance(uvx, list) and uvx and all(isinstance(x, str) and x for x in uvx)):
+        return None
+    if not (isinstance(ver, str) and _VERSION_RE.fullmatch(ver)):
+        return None
+    return {"whitelist": wl, "vision": reply.get("vision") is True, "version": ver, "uvx": uvx}
+
+
+def build_upstream_argv(uvx: list[str], version: str, tools: list[str]) -> list[str]:
+    exe = shutil.which(uvx[0]) or uvx[0]
+    return [exe, *uvx[1:], "--python", UPSTREAM_PYTHON, "--from", f"windows-mcp=={version}",
+            "windows-mcp", "serve", "--no-control", "--tools", ",".join(tools)]
+
+
+def _load_logging_cfg() -> LoggingCfg:
+    """Read [logging] from config.toml read-only (the proxy must never rewrite or move the file)."""
+    cfg = LoggingCfg()
+    try:
+        data = tomllib.loads(paths.config_path().read_text(encoding="utf-8"))
+        section = data.get("logging")
+        if isinstance(section, dict):
+            for key in ("enabled", "log_tool_calls"):
+                if isinstance(section.get(key), bool):
+                    setattr(cfg, key, section[key])
+    except Exception:  # missing / corrupt config: defaults
+        pass
+    return cfg
+
+
+# ---- the proxy -------------------------------------------------------------------------------------
+
+
+class Proxy:
+    def __init__(self, out: BinaryIO, env: dict[str, str] | None = None) -> None:
+        self.env = dict(os.environ if env is None else env)
+        self.out = out
+        self.test_mode = self.env.get(ENV_TEST_MODE) == "1"
+        self.ipc_address = self.env.get(ENV_ADDRESS, "")
+        self.ipc_key = self.env.get(ENV_KEY, "")
+        self._out_lock = threading.Lock()
+        self._up_lock = threading.Lock()
+        self._map_lock = threading.Lock()
+        self._up: Upstream | None = None
+        self._spawns = 0
+        self._shutting_down = False
+        self._client_init: dict | None = None
+        self._inflight: dict[Any, int] = {}  # client request id -> upstream request id
+        self.degraded = True
+        self.allowed: set[str] = set()
+        self.vision = False
+        self.upstream_argv: list[str] = []
+
+    # ---- output ------------------------------------------------------------------------------------
+
+    def _write(self, msg: dict) -> None:
+        data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._out_lock:
+            try:
+                self.out.write(data)
+                self.out.flush()
+            except (OSError, ValueError) as e:
+                log.warning("stdout write failed (%s)", type(e).__name__)
+
+    def _respond(self, rid: Any, result: dict) -> None:
+        self._write({"jsonrpc": "2.0", "id": rid, "result": result})
+
+    def _error(self, rid: Any, code: int, message: str) -> None:
+        self._write({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+
+    # ---- IPC ---------------------------------------------------------------------------------------
+
+    def _ipc(self, op: str, **fields: Any) -> dict | None:
+        try:
+            return ipc_request(self.ipc_address, self.ipc_key, {"op": op, **fields}, op_timeout(op))
+        except IpcError as e:
+            log.warning("IPC %s failed: %s", op, e)
+            return None
+
+    def configure(self) -> None:
+        """Fetch the config over IPC. Without it the proxy runs degraded: only AskUser, no upstream."""
+        reply = None
+        for attempt in range(CONFIG_ATTEMPTS):
+            reply = self._ipc("config")
+            if reply is not None:
+                break
+            time.sleep(0.2 * (attempt + 1))
+        parsed = parse_remote_config(reply) if reply is not None else None
+        if parsed is None:
+            log.error("no usable config over IPC; running without Windows-MCP")
+            return
+        tools = tool_policy.allowed_tools(parsed["whitelist"], parsed["vision"])
+        self.allowed = set(tools)
+        self.vision = parsed["vision"]
+        self.degraded = False
+        override = self.env.get(ENV_UPSTREAM_COMMAND)
+        if self.test_mode and override:
+            try:
+                cmd = json.loads(override)
+                if isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd):
+                    self.upstream_argv = cmd
+            except ValueError:
+                log.error("bad %s", ENV_UPSTREAM_COMMAND)
+        if not self.upstream_argv and tools:
+            self.upstream_argv = build_upstream_argv(parsed["uvx"], parsed["version"], tools)
+        log.info("configured: %d tools, vision=%s", len(tools), self.vision)
+
+    # ---- upstream lifecycle ------------------------------------------------------------------------
+
+    def _spawn_locked(self) -> Upstream:
+        if self._shutting_down:
+            raise UpstreamError("shutting down")
+        if not self.upstream_argv:
+            raise UpstreamError("no upstream configured")
+        if self._spawns >= MAX_SPAWNS:
+            raise UpstreamError("upstream gave up")
+        self._spawns += 1
+        up = Upstream(self.upstream_argv, upstream_env(self.env), self._on_upstream_request,
+                      self._on_upstream_notification, self._on_upstream_exit)
+        self._up = up
+        up.start()
+        return up
+
+    def _initialize_locked(self, up: Upstream) -> None:
+        params = dict(self._client_init or {})
+        params.setdefault("protocolVersion", DEFAULT_PROTOCOL)
+        params["capabilities"] = {}  # no sampling/elicitation/roots for the upstream
+        params.setdefault("clientInfo", {"name": "hk-mcp-proxy", "version": __version__})
+        resp = up.request("initialize", params, INIT_TIMEOUT)
+        if "result" not in resp or not isinstance(resp["result"], dict):
+            raise UpstreamError("upstream initialize failed")
+        up.init_result = resp["result"]
+        up.notify("notifications/initialized")
+        up.initialized = True
+
+    def ensure_upstream(self) -> Upstream:
+        """Running + initialized upstream, (re)starting it if allowed. Raises UpstreamError."""
+        with self._up_lock:
+            up = self._up
+            if up is not None and up.alive and up.initialized:
+                return up
+            if up is None or not up.alive:
+                up = self._spawn_locked()
+            try:
+                self._initialize_locked(up)
+            except UpstreamError:
+                up.close(grace=0)
+                raise
+            if self._shutting_down:
+                up.close(grace=0)
+                raise UpstreamError("shutting down")
+            return up
+
+    def start_upstream(self) -> None:
+        """Spawn (not initialize) the upstream early so uvx can warm up while claude connects."""
+        if self.degraded or not self.upstream_argv:
+            return
+        with self._up_lock:
+            if self._up is None:
+                try:
+                    self._spawn_locked()
+                except UpstreamError as e:
+                    log.error("upstream start failed: %s", e)
+
+    def _on_upstream_exit(self, up: Upstream) -> None:
+        if self._shutting_down:
+            return
+        with self._up_lock:
+            can_restart = self._up is up and self._spawns < MAX_SPAWNS
+        if can_restart:
+            log.warning("restarting upstream")
+            threading.Thread(target=self._restart_quietly, name="upstream-restart", daemon=True).start()
+        else:
+            log.error("upstream died, no restarts left")
+
+    def _restart_quietly(self) -> None:
+        try:
+            self.ensure_upstream()
+        except UpstreamError as e:
+            log.error("upstream restart failed: %s", e)
+
+    def _on_upstream_request(self, msg: dict) -> None:
+        up = self._up
+        if up is None:
+            return
+        method = msg.get("method")
+        if method == "ping":
+            up.respond(msg["id"], {})
+        elif method == "roots/list":
+            up.respond(msg["id"], {"roots": []})
+        else:
+            up.respond(msg["id"], error={"code": -32601, "message": "Method not found"})
+
+    def _on_upstream_notification(self, msg: dict) -> None:
+        if msg.get("method") in _FORWARD_NOTIFICATIONS:
+            self._write({"jsonrpc": "2.0", "method": msg["method"], "params": msg.get("params") or {}})
+
+    def shutdown(self) -> None:
+        self._shutting_down = True
+        up = self._up
+        if up is not None:
+            up.close(grace=1.0)
+
+    # ---- client messages ---------------------------------------------------------------------------
+
+    def handle_line(self, raw: bytes) -> None:
+        raw = raw.strip()
+        if not raw:
+            return
+        try:
+            msg = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._error(None, -32700, "Parse error")
+            return
+        if not isinstance(msg, dict):
+            self._error(None, -32600, "Invalid Request")
+            return
+        method = msg.get("method")
+        if not isinstance(method, str):
+            return  # a response from the client: we never send requests to it
+        if "id" not in msg or msg["id"] is None:
+            self._client_notification(method, msg.get("params"))
+            return
+        threading.Thread(target=self._handle_request, args=(msg["id"], method, msg.get("params")),
+                         name=f"req-{method}", daemon=True).start()
+
+    def _client_notification(self, method: str, params: Any) -> None:
+        if method != "notifications/cancelled" or not isinstance(params, dict):
+            return  # notifications/initialized was already sent to the upstream by the proxy
+        with self._map_lock:
+            uid = self._inflight.get(params.get("requestId"))
+        up = self._up
+        if uid is not None and up is not None and up.alive:
+            with contextlib.suppress(UpstreamError):
+                up.notify("notifications/cancelled", {"requestId": uid, "reason": params.get("reason")})
+
+    def _handle_request(self, rid: Any, method: str, params: Any) -> None:
+        params = params if isinstance(params, dict) else {}
+        try:
+            if method == "initialize":
+                self._respond(rid, self._initialize(params))
+            elif method == "ping":
+                self._respond(rid, {})
+            elif method == "tools/list":
+                self._respond(rid, self._tools_list(params))
+            elif method == "tools/call":
+                self._respond(rid, self._tools_call(rid, params))
+            elif method == "logging/setLevel":
+                self._forward_plain(rid, method, params)
+            else:
+                self._error(rid, -32601, "Method not found")
+        except Exception:
+            log.exception("request %s failed", method)
+            self._error(rid, -32603, "Internal error")
+
+    def _forward_plain(self, rid: Any, method: str, params: dict) -> None:
+        try:
+            resp = self.ensure_upstream().request(method, params, LIST_TIMEOUT)
+        except UpstreamError:
+            self._respond(rid, {})
+            return
+        self._write({"jsonrpc": "2.0", "id": rid, **{k: v for k, v in resp.items() if k in ("result", "error")}})
+
+    def _initialize(self, params: dict) -> dict:
+        self._client_init = params
+        base: dict = {}
+        if not self.degraded and self.upstream_argv:
+            try:
+                base = self.ensure_upstream().init_result or {}
+            except UpstreamError as e:
+                log.error("upstream initialize failed: %s", e)
+        caps_in = base.get("capabilities") if isinstance(base.get("capabilities"), dict) else {}
+        tools_cap = caps_in.get("tools") if isinstance(caps_in.get("tools"), dict) else {}
+        caps: dict = {"tools": tools_cap}
+        if isinstance(caps_in.get("logging"), dict):
+            caps["logging"] = caps_in["logging"]
+        info = base.get("serverInfo") if isinstance(base.get("serverInfo"), dict) else {}
+        version = info.get("version") if isinstance(info.get("version"), str) else __version__
+        protocol = base.get("protocolVersion") or params.get("protocolVersion") or DEFAULT_PROTOCOL
+        return {"protocolVersion": protocol, "capabilities": caps,
+                "serverInfo": {"name": SERVER_NAME, "version": version}}
+
+    def _tools_list(self, params: dict) -> dict:
+        tools: list[dict] = []
+        next_cursor = None
+        if not self.degraded and self.allowed and self.upstream_argv:
+            try:
+                resp = self.ensure_upstream().request("tools/list", params, LIST_TIMEOUT)
+                result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+                for tool in result.get("tools") or []:
+                    if isinstance(tool, dict) and tool.get("name") in self.allowed:
+                        tools.append(tool)
+                next_cursor = result.get("nextCursor")
+            except UpstreamError as e:
+                log.error("tools/list from upstream failed: %s", e)
+        if not params.get("cursor"):
+            tools.append(ask_user_spec())
+        out: dict = {"tools": tools}
+        if isinstance(next_cursor, str) and next_cursor:
+            out["nextCursor"] = next_cursor
+        return out
+
+    # ---- tools/call ----------------------------------------------------------------------------------
+
+    def _gate(self, call_id: str, tool: str, args: dict) -> str:
+        """'' when allowed, else a deny reason."""
+        reply = self._ipc("gate", call_id=call_id, tool=tool, args=args)
+        if reply is None:
+            return "ipc"
+        if reply.get("allow") is True:
+            return ""
+        reason = reply.get("reason")
+        return reason if isinstance(reason, str) and reason else "denied"
+
+    def _clipboard_excluded(self) -> bool:
+        if self.test_mode:
+            flag = self.env.get(ENV_TEST_CLIPBOARD_EXCLUDED)
+            if flag in ("0", "1"):
+                return flag == "1"
+        try:
+            from hotkey_agent import context
+
+            return context.clipboard_is_excluded()
+        except Exception as e:
+            log.warning("clipboard exclusion check failed (%s); treating as excluded", type(e).__name__)
+            return True
+
+    def _tools_call(self, rid: Any, params: dict) -> dict:
+        started = time.monotonic()
+        name = params.get("name")
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        if not isinstance(name, str) or not name:
+            return text_result(tr("proxy.invalid_args", tool="?"), True)
+        if not isinstance(args, dict):
+            return text_result(tr("proxy.invalid_args", tool=name), True)
+        if name == ASK_USER:
+            return self._ask_user(args)
+        if name not in self.allowed:
+            log.info("tools/call %s denied: not allowed", name)
+            return text_result(deny_text(name, "not_allowed"), True)
+        if self.degraded:
+            return text_result(deny_text(name, "ipc"), True)
+
+        call_id = uuid.uuid4().hex
+        gated = name in tool_policy.PAUSE_TOOLS
+        if gated:
+            reason = self._gate(call_id, name, args)
+            if reason:
+                log.info("tools/call %s denied by gate: %s", name, reason)
+                return text_result(deny_text(name, reason), True)
+        if tool_policy.is_destructive_call(name, args):
+            reply = self._ipc("confirm", call_id=call_id, tool=name, args=args,
+                              summary=confirm_summary(name, args))
+            if reply is None:
+                return text_result(deny_text(name, "ipc"), True)
+            if reply.get("allow") is not True:
+                log.info("tools/call %s not confirmed", name)
+                return text_result(deny_text(name, "not_confirmed"), True)
+            if gated:
+                reason = self._gate(call_id, name, args)
+                if reason:
+                    log.info("tools/call %s denied by gate after confirm: %s", name, reason)
+                    return text_result(deny_text(name, reason), True)
+
+        fwd_args = sanitize_args(name, args, self.vision)
+        if is_clipboard_read(name, fwd_args) and self._clipboard_excluded():
+            log.info("tools/call Clipboard read blocked: clipboard excluded")
+            return text_result(tr("proxy.clipboard_hidden"), False)
+
+        fwd_params = dict(params)
+        fwd_params["arguments"] = fwd_args
+        result, ok = self._forward_call(rid, name, fwd_params, started)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        log.info("tools/call %s ok=%s ms=%d", name, ok, duration_ms)
+        done = {"call_id": call_id, "tool": name, "args": fwd_args, "ok": ok, "duration_ms": duration_ms,
+                "summary": describe(name, fwd_args)}
+        threading.Thread(target=self._ipc, args=("tool_done",), kwargs=done, name="tool-done",
+                         daemon=True).start()
+        return result
+
+    def _forward_call(self, rid: Any, name: str, params: dict, started: float) -> tuple[dict, bool]:
+        try:
+            up = self.ensure_upstream()
+        except UpstreamError as e:
+            log.error("upstream unavailable for %s: %s", name, e)
+            return text_result(t("error.windows_mcp_failed"), True), False
+
+        def remember(uid: int) -> None:
+            with self._map_lock:
+                self._inflight[rid] = uid
+
+        timeout = max(MIN_FORWARD_TIMEOUT, CALL_BUDGET - (time.monotonic() - started))
+        try:
+            resp = up.request("tools/call", params, timeout, on_id=remember)
+        except UpstreamError as e:
+            log.error("tools/call %s failed upstream: %s", name, e)
+            return text_result(tr("proxy.upstream_crashed"), True), False
+        finally:
+            with self._map_lock:
+                self._inflight.pop(rid, None)
+        if "error" in resp:
+            err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
+            message = str(err.get("message") or "")[:500]
+            return text_result(tr("proxy.upstream_error", message=message), True), False
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            return text_result(tr("proxy.upstream_error", message="invalid result"), True), False
+        return result, result.get("isError") is not True
+
+    def _ask_user(self, args: dict) -> dict:
+        question = args.get("question")
+        if not isinstance(question, str) or not question.strip():
+            return text_result(tr("proxy.invalid_args", tool=ASK_USER), True)
+        raw = args.get("options")
+        options = [o for o in raw if isinstance(o, str)] if isinstance(raw, list) else []
+        allow_text = args.get("allow_text")
+        allow_text = allow_text if isinstance(allow_text, bool) else not options
+        reply = self._ipc("ask", call_id=uuid.uuid4().hex, question=question, options=options,
+                          allow_text=allow_text or not options)
+        answer = reply.get("answer") if reply is not None else None
+        if not isinstance(answer, str):
+            return text_result(tr("proxy.ask.no_answer"), True)
+        return text_result(answer, False)
+
+    # ---- main loop -----------------------------------------------------------------------------------
+
+    def serve(self, inp: BinaryIO) -> int:
+        try:
+            while True:
+                line = inp.readline()
+                if not line:
+                    break
+                self.handle_line(line)
+        except (OSError, ValueError) as e:
+            log.warning("stdin failed (%s)", type(e).__name__)
+        finally:
+            log.info("stdin closed, shutting down")
+            self.shutdown()
+        return 0
+
+
+def run(argv: list[str]) -> int:
+    del argv  # no options yet; claude passes none
+    out = sys.stdout.buffer
+    inp = sys.stdin.buffer
+    sys.stdout = sys.stderr  # stray prints must never corrupt the protocol stream
+    try:
+        from hotkey_agent.logging_setup import setup_logging
+
+        setup_logging(_load_logging_cfg(), console=False, name=f"mcp-proxy-{os.getpid()}")
+    except Exception as e:
+        print(f"hk-mcp-proxy: logging setup failed ({type(e).__name__})", file=sys.stderr)
+    proxy = Proxy(out)
+    proxy.configure()
+    proxy.start_upstream()
+    return proxy.serve(inp)

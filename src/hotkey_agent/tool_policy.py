@@ -87,11 +87,28 @@ def is_destructive_call(tool: str, args: dict) -> bool:
             return True  # unknown or ambiguous argument shape
         return _powershell_needs_confirm(scripts[0])
     if tool in ("Process", "FileSystem", "Registry"):
+        # windows-mcp 0.9.0: Process mode list|kill; FileSystem read|write|copy|move|delete|list|search|info;
+        # Registry get|set|delete|list.
         mode = str(args.get("mode") or args.get("action") or args.get("operation") or "").lower()
         if mode not in _READ_MODES:
             return True
-        return any(k in args for k in ("kill", "delete", "write", "force"))
+        return any(_truthy(args.get(k)) for k in ("kill", "delete", "write"))
+    if tool == "App":
+        # mode launch (by Start-menu name) | launch_executable (any exe + args) | resize | switch.
+        # launch_executable can run e.g. powershell.exe with arbitrary arguments -> always confirm.
+        mode = str(args.get("mode") or "launch").lower()
+        return mode not in ("launch", "resize", "switch") or bool(args.get("executable") or args.get("args"))
     return False
+
+
+def _truthy(v: object) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+# Arguments the proxy removes before forwarding (they would write files to disk).
+STRIP_ARGS: dict[str, tuple[str, ...]] = {"Snapshot": ("save_path",), "Screenshot": ("save_path",)}
 
 
 def allowed_tools(whitelist: list[str] | tuple[str, ...], vision: bool) -> list[str]:

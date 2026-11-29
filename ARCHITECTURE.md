@@ -248,8 +248,20 @@ Started by claude as `[hk-mcp-proxy.exe]` (frozen) or `[python, -m, hotkey_agent
 env `HK_IPC_ADDRESS`, `HK_IPC_KEY` come from mcp.json.
 * Gets its config via IPC `config`, then spawns upstream
   `uvx --python 3.14 --from windows-mcp==<ver> windows-mcp serve --tools <tool_policy.allowed_tools(...)>`,
-  env `ANONYMIZED_TELEMETRY=false`; forwards initialize/notifications. (Exact upstream CLI and tool argument
-  names are verified against the windows-mcp 0.9.0 sources in stage 2c.)
+  `--no-control` (0.9.0 has its own "desktop control" layer: a Tk consent countdown dialog, its own input
+  protection and idle-wait; it would compete with our pause and show foreign UI, so it is disabled and our
+  proxy gate + hooks do that job), env `ANONYMIZED_TELEMETRY=false`; forwards initialize/notifications.
+* Verified windows-mcp 0.9.0 tool args (src/windows_mcp/tools/*.py): `App(mode=launch|launch_executable|
+  resize|switch, name, window_loc, window_size, executable, args, cwd)`, `Click(loc|label, button, clicks)`,
+  `Type(text, loc|label, clear, caret_position, press_enter)`, `Scroll(loc|label, type, direction, ...)`,
+  `Move(loc|label, drag, from_loc, duration)`, `Shortcut(shortcut: str)`, `Wait(duration: int)`,
+  `WaitFor(condition, text, window_name, timeout, interval, use_dom)`, `PowerShell(command, timeout,
+  max_output)`, `Process(mode=list|kill, name, pid, sort_by, limit, force)`, `Clipboard(mode=get|set, text)`,
+  `FileSystem(mode=read|write|copy|move|delete|list|search|info, path, ...)`, `Registry(mode=get|set|delete|
+  list, path, name, value)`, `Snapshot(use_vision, use_dom, use_annotation, use_ui_tree, display, region,
+  save_path)`, `Screenshot(use_annotation, display, region, save_path)`, `MultiSelect(locs|labels,
+  press_ctrl)`, `MultiEdit(locs|labels)`, `DisplayInventory()`. CLI `serve` has `--tools`, `--exclude-tools`,
+  `--control/--no-control`. The proxy drops `tool_policy.STRIP_ARGS` (save_path) before forwarding.
 * `tools/list`: upstream tools filtered by the whitelist + own tool `AskUser {question, options[], allow_text}`.
 * `tools/call` order: (1) not allowed -> result `isError:true`; (2) tool in `tool_policy.PAUSE_TOOLS` ->
   `gate` (blocks while paused, deny after cancel/kill); (3) `tool_policy.is_destructive_call` -> `confirm`;

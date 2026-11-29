@@ -53,6 +53,14 @@ def test_unknown_powershell_arg_shape_confirms() -> None:
     ("FileSystem", {"mode": "delete", "path": "x"}, True),
     ("FileSystem", {"mode": "read", "path": "x"}, False),
     ("Registry", {"mode": "write"}, True),
+    ("Process", {"mode": "list", "force": False}, False),
+    ("Process", {"mode": "kill", "name": "x", "force": "false"}, True),
+    ("Registry", {"mode": "get", "path": "HKCU\\Software"}, False),
+    ("App", {"mode": "launch", "name": "Notepad"}, False),
+    ("App", {"mode": "switch", "name": "Notepad"}, False),
+    ("App", {"mode": "launch_executable", "executable": "powershell.exe", "args": ["-c", "rm x"]}, True),
+    ("App", {"mode": "launch", "name": "x", "executable": "cmd.exe"}, True),
+    ("Clipboard", {"mode": "set", "text": "x"}, False),
     ("Click", {"loc": [1, 2]}, False),
 ])
 def test_other_tools(tool: str, args: dict, expected: bool) -> None:

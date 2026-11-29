@@ -232,6 +232,14 @@ STRINGS: dict[str, str] = {
     "macro.replaying": "Виконую макрос «{name}»",
     "macro.replay_failed": "Макрос не спрацював. Виконую через ШІ…",
     "macro.replay_done": "Макрос «{name}» виконано",
+    "macro.step.hotkey": "Натиснути {keys}",
+    "macro.step.launch": "Запустити {target}",
+    "macro.step.url": "Відкрити посилання {url}",
+    "macro.step.powershell": "[PowerShell] Виконати команду:\n{script}",
+    "macro.step.wait": "Зачекати {seconds} с",
+    "macro.step.volume": "Змінити гучність ({detail})",
+    "macro.step.media": "Керування медіа: {value}",
+    "macro.step.window": "Керування вікном: {value}",
 
     # ---- fast path ----
     "fast.volume_up": "Гучність збільшено",

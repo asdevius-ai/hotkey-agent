@@ -402,7 +402,7 @@ when it changes. If utilization is present -> source "subscription" (percent = m
 `Island(QWidget)` signals: `submitted(str)`, `dismissed()`, `answered(str)`, `resume_clicked()`,
 `cancel_clicked()`, `open_history(int)`, `save_macro()`. Methods: `show_input(history: list[str])`,
 `set_running(step, model, started_monotonic)`, `set_question(text, options, allow_text)`,
-`set_paused(seconds_left)`, `set_done(short, record_id, offer_macro)`, `set_error(text)`, `hide_animated()`,
+`set_paused(seconds_left, title=None, countdown=True)`, `set_done(short, record_id, offer_macro)`, `set_error(text)`, `hide_animated()`,
 `interactive_rects() -> list[QRect]` (global, for the input-hook ignore list).
 
 ## 14a. Win32 layer (implemented, binding)

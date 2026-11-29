@@ -4,6 +4,7 @@ import pytest
 
 from hotkey_agent import events
 from hotkey_agent.stream_protocol import (
+    MAX_RAW_CHARS,
     AssistantText,
     RateLimit,
     ResultEvent,
@@ -16,6 +17,7 @@ from hotkey_agent.stream_protocol import (
     Usage,
     encode_user_message,
     parse_line,
+    tool_result_text,
 )
 
 
@@ -60,7 +62,28 @@ def test_encode_replaces_lone_surrogates() -> None:
 def test_system_init() -> None:
     [ev] = parse_line(line(INIT))
     assert ev == SystemInit(session_id="s-1", model="claude-haiku-4-5", tools=["mcp__hk__App", "mcp__hk__Click"],
-                            mcp_servers=[{"name": "hk", "status": "connected"}])
+                            mcp_servers=[{"name": "hk", "status": "connected"}], api_key_source="none")
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"), ("none", "none"), (None, None), (5, None), ("<absent>", None),
+])
+def test_system_init_api_key_source(value: object, expected: str | None) -> None:
+    obj = dict(INIT)
+    if value == "<absent>":
+        del obj["apiKeySource"]
+    else:
+        obj["apiKeySource"] = value
+    [ev] = parse_line(line(obj))
+    assert isinstance(ev, SystemInit) and ev.api_key_source == expected
+
+
+def test_permission_denied_is_system_other() -> None:
+    obj = {"type": "system", "subtype": "permission_denied", "tool_name": "mcp__hk__Shell",
+           "tool_use_id": "toolu_1", "decision_reason_type": "mode", "message": "Permission to use ... denied",
+           "uuid": "u", "session_id": "s"}
+    [ev] = parse_line(line(obj))
+    assert ev == SystemOther(subtype="permission_denied", raw=obj)
 
 
 @pytest.mark.parametrize("subtype", ["api_retry", "permission_denied", "compact_boundary", "hook_started"])
@@ -177,7 +200,27 @@ def test_rate_limit_event() -> None:
     '{"no_type":1}', '{"type":"prompt_suggestion","suggestion":"x"}', "[" * 100000 + "]" * 100000,
 ])
 def test_garbage_is_unknown(raw: str) -> None:
-    assert parse_line(raw) == [UnknownEvent(raw)]
+    [ev] = parse_line(raw)
+    assert isinstance(ev, UnknownEvent)
+    assert ev.raw == raw[:MAX_RAW_CHARS]
+
+
+def test_unknown_raw_truncated_to_2000_chars() -> None:
+    assert MAX_RAW_CHARS == 2000
+    big = '{"type":"stream_event","event":{"delta":"' + "ж" * 5000 + '"}}'
+    [ev] = parse_line(big)
+    assert isinstance(ev, UnknownEvent) and ev.raw == big[:2000] and len(ev.raw) == 2000
+    assert UnknownEvent("x" * 2001).raw == "x" * 2000
+    assert UnknownEvent("short").raw == "short"
+    dec = StreamDecoder()
+    [ev2] = dec.feed(("{" * 3000 + "\n").encode("utf-8"))
+    assert isinstance(ev2, UnknownEvent) and len(ev2.raw) == 2000
+
+
+def test_tool_result_text_is_public() -> None:
+    assert tool_result_text("plain") == "plain"
+    assert tool_result_text([{"type": "text", "text": "a"}, {"type": "image", "source": {}}]) == "a\n[image]"
+    assert tool_result_text(None) == ""
 
 
 def test_blank_lines() -> None:

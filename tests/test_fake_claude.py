@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from hotkey_agent.stream_protocol import (
     ResultEvent,
     StreamDecoder,
     SystemInit,
+    SystemOther,
     ToolResult,
     ToolUse,
     UnknownEvent,
@@ -20,13 +22,30 @@ from hotkey_agent.stream_protocol import (
 )
 
 FAKE = Path(__file__).parent / "fake_claude" / "fake_claude.py"
+ALLOWED = ["mcp__hk__App", "mcp__hk__Snapshot", "mcp__hk__AskUser", "mcp__hk__Click", "mcp__hk__Wait"]
 ARGV = [
     "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
     "--model", "haiku", "--tools", "", "--strict-mcp-config", "--mcp-config", "mcp.json",
-    "--allowedTools", "mcp__hk__App", "mcp__hk__Snapshot", "mcp__hk__AskUser",
+    "--allowedTools", *ALLOWED,
     "--permission-mode", "dontAsk", "--append-system-prompt-file", "system_prompt.txt",
     "--setting-sources", "project", "--no-session-persistence", "--disable-slash-commands",
 ]
+
+
+def with_allowed(*rules: str, mode: str = "dontAsk") -> list[str]:
+    """ARGV with another --allowedTools list and permission mode."""
+    head = ARGV[:ARGV.index("--allowedTools") + 1]
+    tail = ARGV[ARGV.index("--permission-mode"):]
+    tail[1] = mode
+    return [*head, *rules, *tail]
+
+
+def raw_objs(raw: bytes) -> list[dict]:
+    return [json.loads(x) for x in raw.decode("utf-8").splitlines() if x.strip()]
+
+
+def tool_result_blocks(raw: bytes) -> list[dict]:
+    return [b for o in raw_objs(raw) if o["type"] == "user" for b in o["message"]["content"]]
 
 
 def run_fake(messages: list[str], env: dict[str, str] | None = None, argv: list[str] | None = None,
@@ -52,7 +71,8 @@ def test_answer_default_with_cyrillic_and_lf_only() -> None:
     init, text, res = evs
     assert init.model == "claude-haiku"
     assert init.mcp_servers == [{"name": "hk", "status": "connected"}]
-    assert init.tools == ["mcp__hk__App", "mcp__hk__Snapshot", "mcp__hk__AskUser"]
+    assert init.tools == ALLOWED
+    assert init.api_key_source == "none"
     assert text.text == "Відповідь: Привіт, як справи?" and text.parent is None
     assert res.result == text.text and not res.is_error and res.subtype == "success"
     assert res.session_id == init.session_id
@@ -69,13 +89,47 @@ def test_two_turns_cost_is_cumulative() -> None:
     assert sum(isinstance(e, SystemInit) for e in evs) == 1
 
 
-def test_init_per_turn_option() -> None:
-    _, evs, _ = run_fake(["a", "b"], env={"FAKE_CLAUDE_INIT_PER_TURN": "1"})
-    assert sum(isinstance(e, SystemInit) for e in evs) == 3
+@pytest.mark.parametrize(("env", "inits"), [
+    ({"FAKE_CLAUDE_INIT": "per_turn"}, 3),
+    ({"FAKE_CLAUDE_INIT_PER_TURN": "1"}, 3),  # legacy alias
+    ({"FAKE_CLAUDE_INIT": "startup"}, 1),
+    ({"FAKE_CLAUDE_INIT": "first_turn"}, 1),
+    ({"FAKE_CLAUDE_INIT": "bogus"}, 1),  # unknown -> startup
+])
+def test_init_modes_count(env: dict[str, str], inits: int) -> None:
+    code, evs, _ = run_fake(["a", "b"], env=env)
+    assert code == 0
+    assert sum(isinstance(e, SystemInit) for e in evs) == inits
+    assert isinstance(evs[0], SystemInit)
+
+
+def test_init_first_turn_without_input_emits_nothing() -> None:
+    code, evs, raw = run_fake([], env={"FAKE_CLAUDE_INIT": "first_turn"})
+    assert code == 0 and raw == b"" and evs == []
+
+
+def test_init_first_turn_waits_for_input() -> None:
+    env = {**os.environ, "FAKE_CLAUDE_INIT": "first_turn"}
+    proc = subprocess.Popen([sys.executable, str(FAKE), *ARGV], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env=env)
+    lines: list[bytes] = []
+    reader = threading.Thread(target=lambda: lines.append(proc.stdout.readline()), daemon=True)
+    try:
+        assert proc.stdin and proc.stdout
+        reader.start()
+        time.sleep(1.0)  # plenty of time for a startup init on a slow CI machine
+        assert lines == [] and proc.poll() is None
+        proc.stdin.write(encode_user_message("x").encode("utf-8"))
+        proc.stdin.flush()
+        reader.join(15)
+        assert lines and isinstance(StreamDecoder().feed(lines[0])[0], SystemInit)
+    finally:
+        proc.kill()
+        proc.wait(10)
 
 
 def test_tools_scenario() -> None:
-    code, evs, _ = run_fake(["[scenario:tools] відкрий блокнот"])
+    code, evs, raw = run_fake(["[scenario:tools] відкрий блокнот"])
     assert code == 0
     assert kinds(evs) == [SystemInit, AssistantText, ToolUse, ToolResult, ToolUse, ToolResult,
                           AssistantText, ResultEvent]
@@ -85,7 +139,13 @@ def test_tools_scenario() -> None:
     assert uses[0].input == {"mode": "launch", "name": "notepad"}
     assert [r.tool_use_id for r in results] == [u.id for u in uses]
     assert not any(r.is_error for r in results)
+    assert [r.content for r in results] == ["App: ok", "Snapshot: ok"]
     assert evs[-1].num_turns == 3
+    # one shape, like the real CLI: a single text result is a plain string on the wire
+    blocks = tool_result_blocks(raw)
+    assert [b["content"] for b in blocks] == ["App: ok", "Snapshot: ok"]
+    assert all("is_error" not in b for b in blocks)
+    assert raw_objs(raw)[-1]["permission_denials"] == []
 
 
 def test_tools_scenario_custom_calls_via_env() -> None:
@@ -103,6 +163,66 @@ def test_question_scenario() -> None:
     [res] = [e for e in evs if isinstance(e, ToolResult)]
     assert res.content == "звіт.docx"
     assert evs[-1].result == "Відкриваю звіт.docx."
+
+
+def test_denied_scenario_dont_ask() -> None:
+    code, evs, raw = run_fake(["[scenario:denied] видали файл", "[scenario:answer] далі"])
+    assert code == 0
+    assert kinds(evs)[:6] == [SystemInit, ToolUse, SystemOther, ToolResult, AssistantText, ResultEvent]
+    use, denied, res = evs[1], evs[2], evs[3]
+    assert use.name == "mcp__hk__Shell"
+    assert denied.subtype == "permission_denied"
+    assert denied.raw["tool_name"] == "mcp__hk__Shell" and denied.raw["tool_use_id"] == use.id
+    assert denied.raw["decision_reason_type"] == "mode"
+    assert "don't ask mode" in denied.raw["message"]
+    assert res.tool_use_id == use.id and res.is_error and res.content == denied.raw["message"]
+    assert evs[5].result == "Не маю дозволу на цю дію." and not evs[5].is_error
+    results = [o for o in raw_objs(raw) if o["type"] == "result"]
+    assert results[0]["permission_denials"] == [
+        {"tool_name": "mcp__hk__Shell", "tool_use_id": use.id, "tool_input": use.input}]
+    assert results[1]["permission_denials"] == []  # per turn
+    [block] = tool_result_blocks(raw)
+    assert isinstance(block["content"], str) and block["is_error"] is True
+
+
+def test_denied_without_dont_ask_has_generic_message() -> None:
+    _, evs, _ = run_fake(["[scenario:denied] x"], argv=with_allowed("mcp__hk__App", mode="default"))
+    [denied] = [e for e in evs if isinstance(e, SystemOther)]
+    assert "decision_reason_type" not in denied.raw
+    assert denied.raw["message"].startswith("Permission to use mcp__hk__Shell has been denied.")
+
+
+@pytest.mark.parametrize(("argv", "denied"), [
+    (with_allowed("mcp__hk__*"), False),
+    (with_allowed("mcp__hk"), False),
+    (with_allowed("mcp__hk__Shell"), False),
+    (with_allowed("mcp__hk__App", mode="bypassPermissions"), False),
+    (with_allowed("mcp__hk__Shellx", "mcp__other__Shell"), True),
+    ([a for a in ARGV if a not in ALLOWED and a != "--allowedTools"], True),  # no --allowedTools at all
+])
+def test_allowed_tools_rules(argv: list[str], denied: bool) -> None:
+    code, evs, _ = run_fake(["[scenario:denied] x"], argv=argv)
+    assert code == 0
+    assert any(isinstance(e, SystemOther) for e in evs) is denied
+    [res] = [e for e in evs if isinstance(e, ToolResult)]
+    assert res.is_error is denied
+    assert evs[-1].result == ("Не маю дозволу на цю дію." if denied else "Файл видалено.")
+
+
+def test_tools_scenario_partial_denial() -> None:
+    calls = [{"name": "App", "arguments": {}}, {"name": "Type", "arguments": {"text": "x"}}]
+    _, evs, raw = run_fake(["[scenario:tools] x"], env={"FAKE_CLAUDE_TOOL_CALLS": json.dumps(calls)})
+    results = [e for e in evs if isinstance(e, ToolResult)]
+    assert [r.is_error for r in results] == [False, True]
+    denials = raw_objs(raw)[-1]["permission_denials"]
+    assert [d["tool_name"] for d in denials] == ["mcp__hk__Type"]
+
+
+def test_slow_scenario_wait_not_allowed_is_denied() -> None:
+    _, evs, _ = run_fake(["[scenario:slow] x"], env={"FAKE_CLAUDE_SLOW_S": "0.1"},
+                         argv=with_allowed("mcp__hk__App"))
+    assert sum(isinstance(e, SystemOther) for e in evs) == 5
+    assert all(e.is_error for e in evs if isinstance(e, ToolResult))
 
 
 def test_error_scenarios() -> None:
@@ -205,7 +325,7 @@ def test_argv_file_records_argv_options_and_env(tmp_path: Path) -> None:
     opts = rec["options"]
     assert opts["--model"] == "haiku"
     assert opts["--tools"] == [""]
-    assert opts["--allowedTools"] == ["mcp__hk__App", "mcp__hk__Snapshot", "mcp__hk__AskUser"]
+    assert opts["--allowedTools"] == ALLOWED
     assert opts["--mcp-config"] == ["mcp.json"]
     assert opts["--append-system-prompt-file"] == "system_prompt.txt"
     assert opts["-p"] is True and opts["--strict-mcp-config"] is True
@@ -249,6 +369,8 @@ for raw in sys.stdin.buffer:
             {"name": n, "inputSchema": {"type": "object"}} for n in ("App", "Snapshot", "AskUser")]}})
     elif method == "tools/call":
         name, args = msg["params"]["name"], msg["params"]["arguments"]
+        if name == os.environ.get("TEST_MCP_CRASH_ON"):
+            os._exit(5)  # the server dies mid-call without answering
         if name == "AskUser":
             content = [{"type": "text", "text": "нотатки.txt"}]
         elif name == "Snapshot":
@@ -278,7 +400,7 @@ def read_log(log: Path) -> list[dict]:
 
 def test_mcp_mode_handshake_and_tools_call(mcp_env: tuple[dict[str, str], Path, list[str]]) -> None:
     env, log, argv = mcp_env
-    code, evs, _ = run_fake(["[scenario:tools] go"], env=env, argv=argv)
+    code, evs, raw = run_fake(["[scenario:tools] go"], env=env, argv=argv)
     assert code == 0
     init = evs[0]
     assert isinstance(init, SystemInit)
@@ -287,6 +409,10 @@ def test_mcp_mode_handshake_and_tools_call(mcp_env: tuple[dict[str, str], Path, 
     results = [e for e in evs if isinstance(e, ToolResult)]
     assert results[0].content == 'called App {"mode": "launch", "name": "notepad"}' and not results[0].is_error
     assert results[1].content == "tree\n[image]" and results[1].is_error
+    wire = [b["content"] for b in tool_result_blocks(raw)]
+    assert wire[0] == results[0].content  # single text block collapsed to a string
+    assert wire[1] == [{"type": "text", "text": "tree"},
+                       {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]
     msgs = read_log(log)
     assert [m.get("method") for m in msgs] == [
         "initialize", "notifications/initialized", "tools/list", None, "tools/call", "tools/call"]
@@ -304,6 +430,32 @@ def test_mcp_mode_question(mcp_env: tuple[dict[str, str], Path, list[str]]) -> N
     calls = [m for m in read_log(log) if m.get("method") == "tools/call"]
     assert calls[0]["params"]["name"] == "AskUser"
     assert calls[0]["params"]["arguments"]["options"] == ["звіт.docx", "нотатки.txt"]
+
+
+def test_mcp_mode_server_crash_mid_call_is_tool_error(mcp_env: tuple[dict[str, str], Path, list[str]]) -> None:
+    env, log, argv = mcp_env
+    calls = [{"name": "App", "arguments": {}}, {"name": "Snapshot", "arguments": {}},
+             {"name": "AskUser", "arguments": {}}]
+    code, evs, raw = run_fake(["[scenario:tools] go", "[scenario:answer] still alive"],
+                              env={**env, "TEST_MCP_CRASH_ON": "Snapshot",
+                                   "FAKE_CLAUDE_TOOL_CALLS": json.dumps(calls)}, argv=argv)
+    assert code == 0
+    results = [e for e in evs if isinstance(e, ToolResult)]
+    assert [r.is_error for r in results] == [False, True, True]  # crash on read, then write to a dead pipe
+    assert all("Connection closed" in r.content for r in results[1:])
+    assert all(isinstance(b["content"], str) for b in tool_result_blocks(raw))
+    finals = [e for e in evs if isinstance(e, ResultEvent)]
+    assert [f.result for f in finals] == ["Готово, Блокнот відкрито.", "Відповідь: still alive"]
+    assert [m["params"]["name"] for m in read_log(log) if m.get("method") == "tools/call"] == ["App", "Snapshot"]
+
+
+def test_mcp_mode_denied_call_never_reaches_server(mcp_env: tuple[dict[str, str], Path, list[str]]) -> None:
+    env, log, argv = mcp_env
+    code, evs, _ = run_fake(["[scenario:denied] x"], env=env, argv=argv)
+    assert code == 0
+    [res] = [e for e in evs if isinstance(e, ToolResult)]
+    assert res.is_error and "denied" in res.content
+    assert not any(m.get("method") == "tools/call" for m in read_log(log))
 
 
 def test_mcp_mode_server_missing_reports_failed(tmp_path: Path) -> None:

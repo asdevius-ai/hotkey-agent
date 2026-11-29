@@ -12,6 +12,10 @@
   #define AppFileVersion AppVersion
 #endif
 
+#if Ver < EncodeVer(6,3,0)
+  #error Inno Setup 6.3 or newer is required (ArchitecturesAllowed=x64compatible)
+#endif
+
 #define AppName "Hotkey Agent"
 #define AppExe "hotkey-agent.exe"
 #define ProxyExe "hk-mcp-proxy.exe"
@@ -70,6 +74,10 @@ Source: "..\dist\hotkey-agent\*"; DestDir: "{app}"; Flags: ignoreversion recurse
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[InstallDelete]
+; Upgrades must not keep stale Qt/Python binaries from the previous version.
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Run]
 ; Start the app as the user who ran the setup (not as the elevated installer account).
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -96,7 +104,8 @@ end;
 
 procedure StopRunningApp();
 begin
-  { The GUI first: claude and the proxy see stdin EOF and shut down their own helpers cleanly. }
+  { Force-stop the GUI first, then the proxy (killed without /T on purpose). claude and windows-mcp are
+    not killed here: they exit on their own when their stdin closes. }
   KillImage('{#AppExe}');
   Sleep(1500);
   KillImage('{#ProxyExe}');
@@ -109,8 +118,9 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall(): Boolean;
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  StopRunningApp();
-  Result := True;
+  { Only after the user confirmed the removal, so cancelling the prompt does not kill the app. }
+  if CurUninstallStep = usUninstall then
+    StopRunningApp();
 end;

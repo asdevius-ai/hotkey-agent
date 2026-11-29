@@ -237,7 +237,10 @@ class IpcServer:
     def __init__(self, handler: Callable[[dict], dict]) -> None   # handler runs on a server worker thread
     address: str; authkey_hex: str
     def start(self) -> None; def stop(self) -> None
-def ipc_request(address: str, authkey_hex: str, msg: dict, timeout: float) -> dict
+def ipc_request(address: str, authkey_hex: str, msg: dict, timeout: float,
+                cancel: threading.Event | None = None) -> dict
+# raises IpcError; subclasses IpcTimeout (budget/timeout) and IpcCancelled (claude cancelled the call)
+# Messages are JSON over send_bytes/recv_bytes (never pickle).
 ```
 Messages proxy -> app:
 * `{"op":"gate","call_id":str,"tool":str,"args":dict}` -> `{"allow":bool,"reason":str}`; the app blocks the

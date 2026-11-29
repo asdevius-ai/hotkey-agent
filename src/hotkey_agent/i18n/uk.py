@@ -336,6 +336,8 @@ STRINGS: dict[str, str] = {
     "proxy.denied.not_confirmed": "Дію не підтверджено користувачем. Не повторюй її без нового дозволу.",
     "proxy.denied.ipc": "Немає зв'язку з програмою Hotkey Agent. Дію не виконано.",
     "proxy.denied.generic": "Дію заборонено. Її не виконано.",
+    "proxy.denied.timeout": "Час на цю дію вичерпано. Її не виконано.",
+    "proxy.confirm.shell_target": "Введення в командний рядок ({target}), буде натиснуто Enter:",
     "proxy.invalid_args": "Неправильні аргументи для інструмента {tool}.",
     "proxy.upstream_crashed": "Windows-MCP аварійно завершився під час дії. Результат невідомий.",
     "proxy.upstream_error": "Помилка Windows-MCP: {message}",

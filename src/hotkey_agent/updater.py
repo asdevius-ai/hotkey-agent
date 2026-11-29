@@ -147,14 +147,19 @@ def parse_release(data: object, current: str = __version__) -> UpdateInfo | None
     )
 
 
-def check_latest(timeout: float = 10) -> UpdateInfo | None:
+def check_latest_ex(timeout: float = 10) -> tuple[UpdateInfo | None, bool]:
+    """(info, failed): info is None both when up to date (failed=False) and when the check failed."""
     try:
         with _open(API_URL, API_HOSTS, timeout, "application/vnd.github+json") as resp:
             raw = resp.read(_MAX_JSON)
-        return parse_release(json.loads(raw.decode("utf-8")))
+        return parse_release(json.loads(raw.decode("utf-8"))), False
     except Exception as exc:  # network, HTTP, JSON: never fatal
         log.warning("update check failed: %s", type(exc).__name__)
-        return None
+        return None, True
+
+
+def check_latest(timeout: float = 10) -> UpdateInfo | None:
+    return check_latest_ex(timeout)[0]
 
 
 def parse_sums(text: str) -> dict[str, str]:

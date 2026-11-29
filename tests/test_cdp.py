@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fake_cdp import FakeCdp
+from fake_cdp import ISOLATED_CTX, PRIVILEGED, FakeCdp
 from hotkey_agent import cdp
 from hotkey_agent.config import Config
 
@@ -51,11 +51,97 @@ def fake():
     f.close()
 
 
+def _evals(fake) -> list[dict]:
+    return [m for m in fake.received if m["method"] == "Runtime.evaluate"]
+
+
+def _methods(fake) -> list[str]:
+    return [m["method"] for m in fake.received]
+
+
+ISOLATED = ["Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"]
+
+
 def test_list_targets(fake):
+    # privileged targets (chrome://, chrome-extension://, devtools://, edge://, brave://, view-source:) are hidden
     assert cdp.list_targets(_cfg(fake.port)) == [
         {"id": "A1", "title": "T", "url": "http://x/"},
-        {"id": "W1", "title": "W", "url": "u"},
+        {"id": "W1", "title": "W", "url": "about:blank"},
     ]
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("http://x/", True), ("https://x/a?b#c", True), ("HTTPS://X/", True), ("file:///C:/a.html", True),
+    ("about:blank", True), ("about:blank#x", False), ("about:srcdoc", False), ("chrome://settings", False),
+    ("devtools://devtools/x", False), ("chrome-extension://id/p.html", False), ("edge://settings", False),
+    ("brave://wallet", False), ("view-source:http://x/", False), ("data:text/html,x", False),
+    ("javascript:alert(1)", False), ("", False), (None, False),
+])
+def test_is_allowed_target_url(url, ok):
+    assert cdp.is_allowed_target_url(url) is ok
+
+
+@pytest.mark.parametrize("tid", [tid for tid, _k, _u in PRIVILEGED])
+def test_privileged_targets_refused_for_every_operation(fake, tid):
+    fake.replies["Runtime.evaluate"] = {"result": {"value": True}}
+    cfg = _cfg(fake.port)
+    assert cdp.get_page_text(cfg, tid) == ""
+    assert cdp.click_selector(cfg, tid, "#a") is False
+    assert cdp.is_password_field(cfg, tid, "#a") is None
+    assert cdp.type_into_selector(cfg, tid, "#a", "x") is False
+    assert fake.received == []                 # never even connected
+
+
+def test_target_navigated_to_privileged_page_is_refused(fake):
+    # listed as http://x/, but its main frame is now chrome://settings: checked again in the session
+    fake.replies["Page.getFrameTree"] = {"frameTree": {"frame": {"id": "F", "url": "chrome://settings/"}}}
+    fake.replies["Runtime.evaluate"] = {"result": {"value": True}}
+    assert cdp.click_selector(_cfg(fake.port), "A1", "#a") is False
+    assert cdp.type_into_selector(_cfg(fake.port), "A1", "#a", "x") is False
+    assert _evals(fake) == [] and "Input.insertText" not in _methods(fake)
+
+
+def test_evaluations_run_in_isolated_world(fake):
+    cdp.get_page_text(_cfg(fake.port), "A1")
+    assert _methods(fake) == ISOLATED
+    world = fake.received[1]["params"]
+    assert world == {"frameId": "F-A1", "worldName": cdp.ISOLATED_WORLD}
+    assert fake.received[2]["params"]["contextId"] == ISOLATED_CTX
+
+
+def _spoofing_page(focus_ok: bool, password: bool):
+    """Main world: page scripts override focus/activeElement/type and always claim "focused, not a password".
+    Isolated world: the real answer."""
+    def reply(msg):
+        expr = msg["params"]["expression"]
+        if msg["params"].get("contextId") != ISOLATED_CTX:
+            return {"result": {"value": "e.focus()" in expr}}   # focus: "ok", password check: "no"
+        if "e.focus()" in expr:
+            if not focus_ok:
+                return {"result": {"value": False}}
+            return {"result": {"value": "password" if password and "if(!false&&" in expr else True}}
+        return {"result": {"value": password}}
+    return reply
+
+
+def test_isolated_world_checks_cannot_be_spoofed_by_the_page(fake):
+    cfg = _cfg(fake.port)
+    fake.replies["Runtime.evaluate"] = _spoofing_page(focus_ok=True, password=True)
+    assert cdp.is_password_field(cfg, "A1", "#pw") is True
+    assert cdp.type_into_selector(cfg, "A1", "#pw", "Секрет") is False
+    fake.replies["Runtime.evaluate"] = _spoofing_page(focus_ok=False, password=False)
+    assert cdp.type_into_selector(cfg, "A1", "#q", "x") is False
+    assert "Input.insertText" not in _methods(fake)
+    assert all(m["params"]["contextId"] == ISOLATED_CTX for m in _evals(fake))
+
+
+@pytest.mark.parametrize("world", [{}, {"executionContextId": "7"}, {"executionContextId": True}])
+def test_no_isolated_world_means_no_evaluation(fake, world):
+    fake.replies["Page.createIsolatedWorld"] = world
+    fake.replies["Runtime.evaluate"] = {"result": {"value": True}}
+    assert cdp.type_into_selector(_cfg(fake.port), "A1", "#q", "x") is False
+    assert cdp.is_password_field(_cfg(fake.port), "A1", "#q") is None
+    assert _evals(fake) == []
 
 
 def test_list_targets_unreachable():
@@ -68,7 +154,7 @@ def test_list_targets_unreachable():
 
 def test_get_page_text_truncates(fake):
     assert cdp.get_page_text(_cfg(fake.port), "A1", max_chars=10) == "x" * 10
-    m = fake.received[0]
+    m = _evals(fake)[0]
     assert m["method"] == "Runtime.evaluate"
     assert m["params"]["returnByValue"] is True
     assert "innerText" in m["params"]["expression"]
@@ -77,7 +163,7 @@ def test_get_page_text_truncates(fake):
 def test_click_selector(fake):
     fake.replies["Runtime.evaluate"] = {"result": {"value": True}}
     assert cdp.click_selector(_cfg(fake.port), "A1", 'a[href="x"]') is True
-    assert json.dumps('a[href="x"]') in fake.received[0]["params"]["expression"]
+    assert json.dumps('a[href="x"]') in _evals(fake)[0]["params"]["expression"]
     fake.replies["Runtime.evaluate"] = {"result": {"value": False}}
     assert cdp.click_selector(_cfg(fake.port), "A1", "#nope") is False
 
@@ -85,22 +171,22 @@ def test_click_selector(fake):
 def test_type_into_selector(fake):
     fake.replies["Runtime.evaluate"] = {"result": {"value": True}}
     assert cdp.type_into_selector(_cfg(fake.port), "A1", "input", "привіт") is True
-    assert [m["method"] for m in fake.received] == ["Runtime.evaluate", "Input.insertText"]
-    assert fake.received[1]["params"] == {"text": "привіт"}
-    assert "document.activeElement!==e" in fake.received[0]["params"]["expression"]
+    assert _methods(fake) == [*ISOLATED, "Input.insertText"]
+    assert fake.received[-1]["params"] == {"text": "привіт"}
+    assert "document.activeElement!==e" in _evals(fake)[0]["params"]["expression"]
 
 
 @pytest.mark.parametrize("focus_value", [False, None, "password", 1])
 def test_type_into_selector_no_insert_when_focus_fails(fake, focus_value):
     fake.replies["Runtime.evaluate"] = {"result": {"value": focus_value}}
     assert cdp.type_into_selector(_cfg(fake.port), "A1", "#q", "секрет") is False
-    assert [m["method"] for m in fake.received] == ["Runtime.evaluate"]
+    assert _methods(fake) == ISOLATED
 
 
 def test_type_into_selector_no_insert_on_script_exception(fake):
     fake.replies["Runtime.evaluate"] = {"result": {"value": True}, "exceptionDetails": {"text": "boom"}}
     assert cdp.type_into_selector(_cfg(fake.port), "A1", "#q", "x") is False
-    assert [m["method"] for m in fake.received] == ["Runtime.evaluate"]
+    assert _methods(fake) == ISOLATED
 
 
 def test_type_into_selector_password_flag_in_script(fake):
@@ -116,7 +202,7 @@ def test_type_into_selector_password_flag_in_script(fake):
 def test_is_password_field(fake, value, expected):
     fake.replies["Runtime.evaluate"] = {"result": {"value": value}}
     assert cdp.is_password_field(_cfg(fake.port), "A1", "#pw") is expected
-    assert "password" in fake.received[0]["params"]["expression"]
+    assert "password" in _evals(fake)[0]["params"]["expression"]
 
 
 def test_format_as_data_fences_and_escapes():

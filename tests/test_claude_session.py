@@ -662,6 +662,18 @@ def test_shutdown_cleans_up(make_mgr):
         mgr.submit("t2", "x", "haiku")
 
 
+def test_old_manager_shutdown_keeps_new_managers_mcp_json(make_mgr):
+    old, _ = make_mgr()
+    mcp = paths.runtime_dir() / "mcp.json"
+    time.sleep(0.05)
+    new, _ = make_mgr()                      # same content, but a new file version
+    assert mcp.exists()
+    old.shutdown()
+    assert mcp.exists()                      # not the file the old manager wrote
+    new.shutdown()
+    assert not mcp.exists()
+
+
 def test_shutdown_during_task_reports_stopped(make_mgr):
     mgr, rec = make_mgr()
     mgr.submit("t1", "[scenario:hang]", "haiku")

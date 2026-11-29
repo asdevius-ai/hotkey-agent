@@ -135,6 +135,16 @@ def test_check_latest_errors_return_none(monkeypatch):
     assert updater.check_latest() is None
 
 
+def test_check_latest_ex_tells_failed_from_up_to_date(monkeypatch):
+    _patch(monkeypatch, {updater.API_URL: json.dumps(_release()).encode()})
+    info, failed = updater.check_latest_ex()
+    assert info is not None and info.version == "9.0.0" and failed is False
+    _patch(monkeypatch, {updater.API_URL: json.dumps({**_release(), "tag_name": "v0.0.1"}).encode()})
+    assert updater.check_latest_ex() == (None, False)          # up to date
+    _patch(monkeypatch, {updater.API_URL: b"not json"})
+    assert updater.check_latest_ex() == (None, True)           # failed
+
+
 def test_download_match(monkeypatch, tmp_path):
     data = b"x" * 200_000
     sums = f"{hashlib.sha256(data).hexdigest().upper()}  {NAME}\n".encode()

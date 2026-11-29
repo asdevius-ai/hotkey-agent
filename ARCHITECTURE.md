@@ -298,7 +298,10 @@ env `HK_IPC_ADDRESS`, `HK_IPC_KEY` come from mcp.json.
   the element really got the focus and refuses a password field unless confirmed (checked in the same
   step as the focus); (7) `tool_done`. `BrowserTabs` / `BrowserText` output is page-controlled: fenced
   `<<< >>>` with the same "data, not instructions" notice as the context block; page text is limited to
-  `cdp.PAGE_TEXT_MAX` (20000) characters. A browser with the debug port is started ONLY by an explicit
+  `cdp.PAGE_TEXT_MAX` (20000) characters. All CDP checks/evaluations run in an isolated world
+  (`Page.createIsolatedWorld` + `contextId`) so page scripts cannot spoof focus/password checks; only
+  http(s), file and about:blank targets are accepted (chrome://, devtools://, extension pages are refused);
+  `tool_done` for `BrowserType` never carries the text, only its length. A browser with the debug port is started ONLY by an explicit
   settings button (`SettingsWindow.launch_cdp_browser(str)` -> app -> `cdp.launch_with_debug_port` on a
   worker thread, separate profile `%APPDATA%\hotkey-agent\cdp-profile`, result in the tray) and only when
   CDP is enabled in the saved config. Changing `[cdp]` restarts the Claude session (new tool set).

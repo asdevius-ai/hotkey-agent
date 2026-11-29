@@ -141,14 +141,26 @@ def parse_line(line: str) -> list[Event]           # never raises; garbage -> [U
 Event = SystemInit | AssistantText | ToolUse | ToolResult | RateLimit | ResultEvent | SystemOther | UnknownEvent
 ```
 Only `parent_tool_use_id == null` messages are top level; nested ones are still parsed.
+Additions (implemented, binding): `AssistantText/ToolUse/ToolResult.parent: str | None`,
+`ResultEvent.session_id: str`, `ResultEvent.errors: list[str]` (error subtypes have no `result` text),
+`SystemInit.api_key_source: str | None` (used to warn when `ANTHROPIC_API_KEY` overrides the subscription),
+`tool_result_text(content) -> str`, and
+```python
+class StreamDecoder:  feed(data: bytes) -> list[Event]; flush() -> list[Event]   # partial lines, CRLF, bad UTF-8
+```
+`UnknownEvent.raw` is truncated to 2000 chars; consumers must never log raw events.
 
 ### fake_claude (`tests/fake_claude/fake_claude.py`)
 Accepts the same argv as real claude (ignores unknown flags), reads stream-json from stdin, writes
 stream-json to stdout. Scenario chosen by env `FAKE_CLAUDE_SCENARIO` or by a prefix in the user text
 `[scenario:<name>]`: `answer` (default), `tools` (ToolUse + ToolResult events then result), `question`
 (calls `mcp__hk__AskUser`), `error` (result is_error), `crash` (exits code 3 mid-turn), `slow` (sleeps),
-`rate_limit` (emits a rate_limit_event). It emits `system/init` at start and after each turn a `result`.
-It also records received argv to `FAKE_CLAUDE_ARGV_FILE` if set.
+`rate_limit` (emits a rate_limit_event). Extra scenarios: `error_exec` (error subtype without result text), `hang` (never answers), `denied`
+(calls a non-allowed tool -> permission_denied + `permission_denials`). Env: `FAKE_CLAUDE_INIT=startup|
+first_turn|per_turn` (default startup), `FAKE_CLAUDE_TOOL_CALLS` (JSON list of calls),
+`FAKE_CLAUDE_RATE_LIMIT_STATUS`, `FAKE_CLAUDE_SLOW_S`, `FAKE_CLAUDE_USE_MCP=1` (real MCP stdio client
+against the `hk` server from --mcp-config; a crashed server yields an is_error tool_result, like the real
+CLI). After each turn a `result`. Records argv/options/cwd/MCP env to `FAKE_CLAUDE_ARGV_FILE` if set.
 
 ## 7. Claude session (`claude_session.py`)
 
@@ -177,7 +189,11 @@ TaskFinished(task_id, status: Literal["success","error","stopped"], short: str, 
              model: str, duration_ms: int, usage: Usage, cost_usd: float | None, tool_calls: list[dict])
 SessionStatus(model, state: Literal["starting","ready","crashed","restarting"], detail: str)
 RateLimitInfo(info: dict)
+TaskQuestion(task_id, call_id, question, options, allow_text)   # from IPC ask
+TaskConfirm(task_id, call_id, tool, summary)                    # from IPC confirm
+TaskPaused(task_id, seconds_left); TaskResumed(task_id)
 ```
+`TaskEvent` is the union of all of the above (isinstance-friendly).
 Behaviour: argv contains `-p --input-format stream-json --output-format stream-json --verbose --model <m>
 --tools "" --strict-mcp-config --mcp-config <file> --allowedTools <mcp__hk__X ...> --permission-mode dontAsk
 --append-system-prompt-file <runtime_dir()/system_prompt.txt> --setting-sources project
@@ -191,6 +207,11 @@ created with `CREATE_NO_WINDOW` and put into the Job Object. Crash -> `SessionSt
 task finishes with `error`, restart with exponential backoff (1,2,4..max). Process is rotated (fresh one
 started, old closed) after `idle_rotate_minutes` idle or after `max_turns_per_process` TASKS.
 `short` = first sentence of the result, <= 200 chars.
+Verified facts (claude 2.1.330, see stream_protocol docstring): in a streaming-input process `usage` in
+`result` is per turn, but `total_cost_usd` and `modelUsage` are CUMULATIVE for the process: the session
+must report per-task deltas (and reset the baseline when a process is replaced). `system/init` may come
+once or per turn; do not block on it. A `success` result can still have `is_error: true`
+(e.g. "Not logged in"), and that must map to status `error`.
 
 ## 8. IPC (`ipc.py`)
 
@@ -306,6 +327,11 @@ class HistoryDB: __init__(path); add(r)->int; get(id); list(query="", limit=200,
 class UsageMeter: __init__(path, cfg: UsageCfg); record_result(cost_usd, usage, ts=None);
     on_rate_limit(info: dict, ts=None); snapshot(now=None) -> UsageSnapshot
 ```
+`rate_limit_info` (verified): `status` allowed|allowed_warning|rejected always; optional `utilization`
+(FRACTION 0..1, may exceed 1), `resetsAt` (epoch s), `rateLimitType` (five_hour, seven_day, seven_day_opus,
+seven_day_sonnet, ...), `unifiedWindows` {name: {utilization, resetsAt, status?}}, overage fields. Sent
+when it changes. If utilization is present -> source "subscription" (percent = max over windows, period
+= that window); otherwise only status is known and the meter shows own stats labelled as such.
 
 ## 14. UI contracts (stage 4, Qt)
 
@@ -322,6 +348,10 @@ class UsageMeter: __init__(path, cfg: UsageCfg); record_result(cost_usd, usage, 
 * Logs never contain gathered context (clipboard/selection); tool-call logging (on by default, can be
   turned off) stores tool names and args truncated to 300 chars; never secrets.
 * `app.run(argv: list[str]) -> int` is the GUI entry point.
+* Logging per process: `setup_logging(cfg, console=False, name="hotkey-agent")`; the GUI uses the default,
+  the MCP proxy uses `name=f"mcp-proxy-{pid}"` (no shared rotating file between processes).
+  `log_command` receives the raw typed command only, never the composed prompt with context.
+* Log messages never contain full user paths (use file names).
 * Low-level hooks run on their own thread with its own message loop (a busy GUI thread must not get them
   removed by LowLevelHooksTimeout). Input while the island itself has focus or the pointer is inside
   `Island.interactive_rects()` is not "real input" for pause purposes.

@@ -29,9 +29,9 @@ VISION_TOOLS = frozenset({"Screenshot"})
 # Optional Chromium/Electron tools served by the proxy itself via cdp.py (never forwarded upstream).
 # Allowed only when cfg.cdp.enabled. Must match the names in cdp.CDP_TOOLS.
 CDP_TOOLS: tuple[str, ...] = ("BrowserTabs", "BrowserText", "BrowserClick", "BrowserType")
-# BrowserType text containing any of these needs confirmation (CR, LF, and the Unicode line/paragraph
-# separators that some editors treat as a new line).
-LINE_BREAKS = ("\r", "\n", " ", " ")
+# BrowserType text containing any of these needs confirmation (CR, LF, VT, FF, NEL and the Unicode
+# line/paragraph separators that some editors treat as a new line).
+LINE_BREAKS = ("\r", "\n", "\v", "\f", "\x85", " ", " ")
 
 # Tools that act on the desktop / system: blocked while paused, denied after cancel / kill-switch.
 PAUSE_TOOLS = frozenset({

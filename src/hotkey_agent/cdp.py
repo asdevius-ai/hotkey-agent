@@ -35,6 +35,10 @@ _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _BROWSER_EXES = {"chrome": "chrome.exe", "msedge": "msedge.exe", "brave": "brave.exe"}
 BROWSERS: tuple[str, ...] = tuple(_BROWSER_EXES)  # ids accepted by launch_with_debug_port
+# Only ordinary web pages / local files are ever listed or touched; chrome://, edge://, brave://,
+# devtools://, chrome-extension://, view-source:, data:, javascript: ... targets are refused.
+_ALLOWED_SCHEMES = frozenset({"http", "https", "file"})
+ISOLATED_WORLD = "hotkey-agent"  # our checks run here: page scripts cannot override its JS globals
 
 
 class CdpError(Exception):
@@ -70,11 +74,26 @@ def _http_get_json(cfg: Any, path: str, timeout: float) -> Any:
     return json.loads(data.decode("utf-8"))
 
 
+def is_allowed_target_url(url: Any) -> bool:
+    """True for http(s):// and file:// pages and exactly about:blank; everything else is refused."""
+    if not isinstance(url, str):
+        return False
+    if url == "about:blank":
+        return True
+    try:
+        scheme = urlparse(url).scheme.lower()
+    except ValueError:
+        return False
+    return scheme in _ALLOWED_SCHEMES
+
+
 def _raw_targets(cfg: Any, timeout: float) -> list[dict]:
+    """Page / webview targets with an allowed URL (the single filter for every Browser* operation)."""
     data = _http_get_json(cfg, "/json/list", timeout)
     if not isinstance(data, list):
         return []
-    return [d for d in data if isinstance(d, dict) and d.get("type") in ("page", "webview")]
+    return [d for d in data if isinstance(d, dict) and d.get("type") in ("page", "webview")
+            and is_allowed_target_url(d.get("url"))]
 
 
 def list_targets(cfg: Any, timeout: float = 2) -> list[dict]:
@@ -245,21 +264,38 @@ def _session(cfg: Any, target_id: str, timeout: float = 5) -> Iterator[Callable[
         ws.close()
 
 
-def _call(cfg: Any, target_id: str, calls: list[tuple[str, dict]], timeout: float = 5) -> list[dict]:
-    """Run CDP commands in order on one target; returns the `result` of each."""
-    with _session(cfg, target_id, timeout) as command:
-        return [command(method, params) for method, params in calls]
+def _isolated_context(command: Callable[[str, dict], dict]) -> int:
+    """Create our isolated world in the target's main frame and return its execution context id.
+
+    The DOM is shared with the page, but JS globals and prototypes are not: a page that overrides
+    ``document.querySelector``, ``HTMLElement.prototype.focus`` or the ``activeElement`` / ``type`` getters
+    in its own world cannot change what our checks see. The frame URL is re-checked here (the target may
+    have navigated to a chrome:// page since it was listed)."""
+    tree = command("Page.getFrameTree", {}).get("frameTree")
+    frame = tree.get("frame") if isinstance(tree, dict) else None
+    frame_id = frame.get("id") if isinstance(frame, dict) else None
+    if not isinstance(frame_id, str) or not frame_id:
+        raise CdpError("no main frame")
+    if not is_allowed_target_url(frame.get("url")):
+        raise CdpError("refusing target url")
+    ctx = command("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": ISOLATED_WORLD})
+    ctx_id = ctx.get("executionContextId")
+    if isinstance(ctx_id, bool) or not isinstance(ctx_id, int):
+        raise CdpError("no isolated context")
+    return ctx_id
 
 
-def _eval_value(cfg: Any, target_id: str, expression: str) -> Any:
-    res = _call(
-        cfg,
-        target_id,
-        [("Runtime.evaluate", {"expression": expression, "returnByValue": True})],
-    )[0]
+def _evaluate(command: Callable[[str, dict], dict], ctx_id: int, expression: str) -> Any:
+    res = command("Runtime.evaluate", {"expression": expression, "contextId": ctx_id, "returnByValue": True})
     if "exceptionDetails" in res:
         raise CdpError("script exception")
     return (res.get("result") or {}).get("value")
+
+
+def _eval_value(cfg: Any, target_id: str, expression: str) -> Any:
+    """Evaluate in our isolated world of the target's main frame (never in the page's own world)."""
+    with _session(cfg, target_id) as command:
+        return _evaluate(command, _isolated_context(command), expression)
 
 
 # ---------------------------------------------------------------- operations
@@ -318,8 +354,7 @@ def type_into_selector(cfg: Any, target_id: str, css_selector: str, text: str,
     )
     try:
         with _session(cfg, target_id) as command:
-            res = command("Runtime.evaluate", {"expression": focus, "returnByValue": True})
-            if "exceptionDetails" in res or (res.get("result") or {}).get("value") is not True:
+            if _evaluate(command, _isolated_context(command), focus) is not True:
                 return False
             command("Input.insertText", {"text": text})
     except (OSError, ValueError, CdpError) as exc:

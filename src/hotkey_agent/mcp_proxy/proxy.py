@@ -224,7 +224,7 @@ def password_confirm_summary(args: dict) -> str:
 
 
 def redact_password_args(args: dict) -> dict:
-    """Arguments for logs / tool_done after typing into a password field (the text is dropped)."""
+    """Arguments for logs / tool_done of BrowserType: the text is replaced by its length."""
     out = dict(args)
     if isinstance(out.get("text"), str):
         out["text"] = f"<{len(out['text'])}>"
@@ -894,7 +894,10 @@ class Proxy:
         finally:
             if locked:
                 self._cdp_lock.release()
-        self._report_done(call_id, name, redact_password_args(args) if password else args, ok, started)
+        # BrowserType: the typed text never reaches tool_done / the audit log (only its length), whether or
+        # not the pre-check knew it was a password field (the in-step check may refuse one it missed).
+        self._report_done(call_id, name, redact_password_args(args) if name == "BrowserType" else args, ok,
+                          started)
         return result
 
     @staticmethod

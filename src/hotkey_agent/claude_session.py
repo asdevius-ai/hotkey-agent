@@ -197,6 +197,16 @@ def _write_private(path: Path, text: str) -> None:
         raise
 
 
+def _file_identity(path: Path) -> tuple[int, int, int] | None:
+    """(file id, mtime ns, size) of one concrete file version; every atomic rewrite creates a new file
+    (os.replace), so two managers writing the same content still get different identities."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
 def write_mcp_config(cfg: Config, ipc_address: str, ipc_authkey_hex: str) -> Path:
     """Write ``runtime_dir()/mcp.json`` with the single ``hk`` stdio server (our proxy)."""
     del cfg  # part of the contract; nothing in the config changes the server entry yet
@@ -571,6 +581,7 @@ class SessionManager:
         self._started = False
         self._files_ready = False
         self._mcp_path: Path | None = None
+        self._mcp_identity: tuple[int, int, int] | None = None  # the mcp.json THIS manager wrote
         self._prompt_path: Path | None = None
         self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._stop = threading.Event()
@@ -665,7 +676,7 @@ class SessionManager:
                 self._post(self._finished(task, "stopped", t("error.cancelled"), t("error.cancelled")))
             for p in procs:
                 p.expected_exit = True
-            mcp_path = self._mcp_path
+            mcp_path, mcp_identity = self._mcp_path, self._mcp_identity
         self._stop.set()
         for tm in timers:
             tm.cancel()
@@ -674,7 +685,8 @@ class SessionManager:
             th.start()
         for th in closers:
             th.join(self.SHUTDOWN_GRACE_S + 10)
-        if mcp_path is not None:
+        if mcp_path is not None and mcp_identity is not None and _file_identity(mcp_path) == mcp_identity:
+            # Only the file this manager wrote: a replacement manager may already have written its own.
             with contextlib.suppress(OSError):
                 mcp_path.unlink()
         self._queue.put(_STOP)
@@ -706,6 +718,7 @@ class SessionManager:
         if self._files_ready:
             return
         self._mcp_path = write_mcp_config(self._cfg, self._ipc_address, self._ipc_key)
+        self._mcp_identity = _file_identity(self._mcp_path)
         self._prompt_path = write_system_prompt_file()
         self._files_ready = True
 

@@ -124,6 +124,10 @@ def test_cdp_tools_policy() -> None:
     ({"target_id": "A", "css_selector": "#q", "text": "a\rb"}, True),
     ({"target_id": "A", "css_selector": "#q", "text": "a b"}, True),
     ({"target_id": "A", "css_selector": "#q"}, True),
+    ({"target_id": "A", "css_selector": "#q", "text": "a\vb"}, True),
+    ({"target_id": "A", "css_selector": "#q", "text": "a\fb"}, True),
+    ({"target_id": "A", "css_selector": "#q", "text": "a\x85b"}, True),
+    ({"target_id": "A", "css_selector": "#q", "text": "a b"}, True),
 ])
 def test_browser_type_line_breaks_need_confirm(args: dict, expected: bool) -> None:
     assert tp.is_destructive_call("BrowserType", args) is expected

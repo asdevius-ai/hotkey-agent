@@ -11,7 +11,6 @@ update checks) runs on worker threads and comes back through `Bridge.call`.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import sys
@@ -122,6 +121,7 @@ class App(QObject):
         self.submitting = False             # between Enter and the task start / local result
         self.replaying = False              # a replay macro is running on a worker thread
         self.replay_killed = False          # kill-switch fired during the replay: keep the island hidden
+        self._replay_view: tuple[str, float] = ("", 0.0)   # island text + start of the running replay
         self.pending_session_restart = False  # settings changed while a task ran: restart after it ends
         self.session_restarting = False     # old session shutting down / new one starting (worker thread)
         self._quitting = False
@@ -261,6 +261,7 @@ class App(QObject):
             self.running.killed = True
             self.stop_task("killed")
         self.island.hide_animated()
+        self._apply_pending_restart()   # no-op while a task / replay is still ending (applied there)
 
     # ------------------------------------------------------------- submission
     def on_submit(self, text: str) -> None:
@@ -338,7 +339,9 @@ class App(QObject):
             self.island.set_error(msg)
 
     def _start_llm(self, text: str, ctx_text: str, extra: str = "") -> None:
-        if self.running is not None or self.session_restarting:
+        if self.pending_session_restart:
+            self._apply_pending_restart()   # never submit to a session whose config is outdated
+        if self.running is not None or self.session_restarting or self.pending_session_restart:
             self.island.set_error(t("error.busy"))
             return
         model, body = route_model(text, self.cfg.general.default_model)
@@ -371,16 +374,24 @@ class App(QObject):
         self.stop_replay.clear()
         self.replay_killed = False
         self.replaying = True
-        self.island.set_running(t("macro.replaying", name=m.name), "local", time.monotonic())
+        self._replay_view = (t("macro.replaying", name=m.name), time.monotonic())
+        self.island.set_running(self._replay_view[0], "local", self._replay_view[1])
 
         def work() -> None:
-            res = macros.replay(m, should_stop=self.stop_replay.is_set)
+            res = macros.replay(m, should_stop=self._replay_should_stop)
             self.bridge.run(lambda: self._macro_done(m, res))
 
         run_in_thread("macro", work)
 
+    def _replay_should_stop(self) -> bool:
+        """Replay worker, before every step: holds while the tray pause is on, True after cancel / kill."""
+        while self.agent_paused and not self.stop_replay.is_set():
+            self.stop_replay.wait(0.1)
+        return self.stop_replay.is_set()
+
     def _macro_done(self, m: macros.Macro, res: macros.ReplayResult) -> None:
         self.replaying = False
+        self._apply_pending_restart()     # an LLM fallback below then gets error.busy until it is done
         if self.replay_killed:
             self.replay_killed = False
             self.island.hide_animated()   # kill-switch: no result, no fallback to the LLM
@@ -467,7 +478,9 @@ class App(QObject):
         self._apply_pending_restart()
 
     def _apply_pending_restart(self) -> None:
-        if self.pending_session_restart and self.running is None:
+        """Start a deferred session restart once nothing uses the session (one restart at a time)."""
+        if self.pending_session_restart and not (self.running is not None or self.submitting or self.replaying
+                                                 or self.session_restarting):
             self.pending_session_restart = False
             self._restart_session()
 
@@ -490,6 +503,8 @@ class App(QObject):
 
     def _session_restarted(self) -> None:
         self.session_restarting = False
+        if not self._quitting:
+            self._apply_pending_restart()   # settings changed again while restarting
 
     def stop_task(self, reason: str) -> None:
         run = self.running
@@ -540,6 +555,12 @@ class App(QObject):
             self._pause_timer.start()
         elif not paused and self.running is not None:
             self.pause.resume_now()
+        elif self.replaying:   # the replay worker holds before its next step (_replay_should_stop)
+            if paused:
+                self.tray.show_message(t("common.app_name"), t("tray.menu.paused_hint"))
+                self.island.set_paused(0.0, title=t("island.tray_paused"), countdown=False)
+            else:
+                self.island.set_running(self._replay_view[0], "local", self._replay_view[1])
 
     def _on_question(self, q: TaskQuestion) -> None:
         if self.running is None:
@@ -627,7 +648,8 @@ class App(QObject):
         win = self._windows.get("settings")
         if win is not None:
             if not win.isVisible():
-                win.load(self.cfg)
+                win.load(self.cfg)   # a reused window shows the current config, not the last edit
+            win.set_fast_rule_errors(self.fast.errors)
             win.show()
             win.raise_()
             win.activateWindow()
@@ -675,8 +697,9 @@ class App(QObject):
         self.usage = UsageMeter(paths.usage_path(), new.usage)
         if (old.tools, old.cdp, old.general.claude_command, old.general.uvx_command, old.session) != (
                 new.tools, new.cdp, new.general.claude_command, new.general.uvx_command, new.session):
-            if self.running is not None or self.submitting or self.replaying:
-                self.pending_session_restart = True   # applied when the task ends (_finish_local_state)
+            if self.running is not None or self.submitting or self.replaying or self.session_restarting:
+                # applied when the task / replay / running restart ends: never two restart workers
+                self.pending_session_restart = True
             else:
                 self._restart_session()
         if (old.general.autostart, old.general.admin_mode) != (new.general.autostart, new.general.admin_mode):
@@ -731,17 +754,10 @@ class App(QObject):
     # ---------------------------------------------------------------- updates
     @staticmethod
     def updater_check() -> tuple[object | None, bool]:
-        """(info, failed). `updater.check_latest` returns None for both "up to date" and "failed", so the
-        request is repeated here to tell them apart (the updater module itself stays untouched)."""
+        """(info, failed): info None and failed False means "up to date"."""
         from hotkey_agent import updater
 
-        try:
-            with updater._open(updater.API_URL, updater.API_HOSTS, 10, "application/vnd.github+json") as resp:
-                raw = resp.read(updater._MAX_JSON)
-            return updater.parse_release(json.loads(raw.decode("utf-8"))), False
-        except Exception as exc:  # noqa: BLE001 - network, HTTP, JSON: never fatal
-            log.warning("update check failed: %s", type(exc).__name__)
-            return None, True
+        return updater.check_latest_ex(timeout=10)
 
     @staticmethod
     def update_error_text(exc: BaseException) -> str | None:

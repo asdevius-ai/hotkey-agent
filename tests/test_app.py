@@ -398,3 +398,168 @@ def test_settings_window_is_reused(app):
     app.show_settings()
     assert app._windows["settings"] is first
     first.hide()
+
+
+# ------------------------------------------------------------------------------- final review fixes
+def _changed_cfg(app):
+    import copy
+
+    new = copy.deepcopy(app.cfg)
+    new.general.claude_command = [*new.general.claude_command, f"--changed{len(new.general.claude_command)}"]
+    return new
+
+
+def _count_restarts(app, monkeypatch, real: bool):
+    calls = []
+    orig = app._restart_session
+
+    def spy():
+        calls.append(1)
+        if real:
+            orig()
+
+    monkeypatch.setattr(app, "_restart_session", spy)
+    return calls
+
+
+def test_second_restart_during_restarting_is_serialized(app, monkeypatch):
+    calls = _count_restarts(app, monkeypatch, real=True)
+    app.apply_config(_changed_cfg(app))
+    assert calls == [1] and app.session_restarting
+    app.apply_config(_changed_cfg(app))           # still restarting: no second worker, only pending
+    assert calls == [1] and app.pending_session_restart
+    assert pump(lambda: len(calls) == 2)          # applied in _session_restarted
+    assert not app.pending_session_restart
+    assert pump(lambda: not app.session_restarting)
+    assert calls == [1, 1]
+
+
+def test_pending_restart_applied_after_kill_during_submit(app, monkeypatch):
+    from hotkey_agent import context
+
+    monkeypatch.setattr(context, "gather", lambda c, h=None: (time.sleep(0.5),
+                                                               context.ContextBundle(None, None, None, None, [],
+                                                                                     []))[1])
+    calls = _count_restarts(app, monkeypatch, real=False)
+    app.on_submit("щось зроби")
+    assert app.submitting
+    app.apply_config(_changed_cfg(app))
+    assert calls == [] and app.pending_session_restart
+    app.kill_switch()
+    assert calls == [1] and not app.pending_session_restart
+    pump(lambda: False, timeout=1.0)
+    assert app.running is None
+
+
+def _blocking_replay(steps):
+    from hotkey_agent import macros
+
+    def fake_replay(m, execute=None, should_stop=None):
+        for i in range(3):
+            if should_stop():
+                return macros.ReplayResult(False, "stopped", i, stopped=True)
+            steps.append(i)
+            time.sleep(0.05)
+        return macros.ReplayResult(True, "готово", 3)
+
+    return fake_replay
+
+
+def test_pending_restart_applied_after_killed_replay(app, monkeypatch):
+    from hotkey_agent import macros
+
+    started = threading.Event()
+
+    def fake_replay(m, execute=None, should_stop=None):
+        started.set()
+        while not should_stop():
+            time.sleep(0.01)
+        return macros.ReplayResult(False, "stopped", 0, stopped=True)
+
+    monkeypatch.setattr(macros, "replay", fake_replay)
+    calls = _count_restarts(app, monkeypatch, real=False)
+    app._run_macro(macros.Macro(name="m", kind="replay", command="c"))
+    assert started.wait(2)
+    app.apply_config(_changed_cfg(app))
+    assert calls == [] and app.pending_session_restart
+    app.kill_switch()
+    assert pump(lambda: not app.replaying)
+    assert calls == [1] and not app.pending_session_restart
+
+
+def test_pending_restart_applied_after_stopped_replay(app, monkeypatch):
+    from hotkey_agent import macros
+
+    monkeypatch.setattr(macros, "replay", lambda m, execute=None, should_stop=None:
+                        macros.ReplayResult(False, "stopped", 1, stopped=True))
+    calls = _count_restarts(app, monkeypatch, real=False)
+    app.pending_session_restart = True
+    app._run_macro(macros.Macro(name="m", kind="replay", command="c"))
+    assert pump(lambda: not app.replaying)
+    assert calls == [1]
+
+
+def test_start_llm_refuses_and_triggers_pending_restart(app, monkeypatch):
+    from hotkey_agent.i18n import t
+
+    errors = []
+    monkeypatch.setattr(app.island, "set_error", lambda *a, **k: errors.append(a[0]))
+    calls = _count_restarts(app, monkeypatch, real=True)
+    old = app.session
+    submitted = []
+    monkeypatch.setattr(old, "submit", lambda *a: submitted.append(a))
+    app.pending_session_restart = True
+    app._start_llm("привіт", "")
+    assert calls == [1] and errors == [t("error.busy")] and submitted == [] and app.running is None
+    assert app.session is not old and not app.pending_session_restart
+    assert pump(lambda: not app.session_restarting)
+
+
+def test_tray_pause_holds_replay_and_kill_stops_it(app, monkeypatch):
+    from hotkey_agent import macros
+
+    steps = []
+    monkeypatch.setattr(macros, "replay", _blocking_replay(steps))
+    paused = []
+    monkeypatch.setattr(app.island, "set_paused", lambda *a, **k: paused.append(k))
+    app._run_macro(macros.Macro(name="m", kind="replay", command="c"))
+    app._on_tray_pause(True)
+    assert paused and paused[-1]["countdown"] is False
+    pump(lambda: False, timeout=0.6)
+    held = len(steps)
+    assert held <= 1                              # at most the step that was already running
+    pump(lambda: False, timeout=0.4)
+    assert len(steps) == held and app.replaying   # held while the tray pause is on
+    app._on_tray_pause(False)
+    assert pump(lambda: not app.replaying)
+    assert steps == [0, 1, 2]
+
+    steps.clear()
+    app._on_tray_pause(True)
+    app._run_macro(macros.Macro(name="m", kind="replay", command="c"))
+    pump(lambda: False, timeout=0.4)
+    assert steps == [] and app.replaying
+    app.kill_switch()                             # kill ends the hold: stopped, no step ran
+    assert pump(lambda: not app.replaying)
+    assert steps == []
+    app._on_tray_pause(False)
+
+
+def test_reused_settings_window_refreshes_errors_and_config(app, monkeypatch):
+    app.show_settings()
+    win = app._windows["settings"]
+    win.hide()
+    seen, loaded = [], []
+    monkeypatch.setattr(win, "set_fast_rule_errors", lambda errs: seen.append(list(errs)))
+    monkeypatch.setattr(win, "load", lambda cfg: loaded.append(cfg))
+    monkeypatch.setattr(app.fast, "errors", ["рядок 3: погане правило"])
+    app.show_settings()
+    assert seen == [["рядок 3: погане правило"]] and loaded == [app.cfg]
+    win.hide()
+
+
+def test_updater_check_uses_public_check_latest_ex(app, monkeypatch):
+    from hotkey_agent import updater
+
+    monkeypatch.setattr(updater, "check_latest_ex", lambda timeout=10: (None, True))
+    assert app.updater_check() == (None, True)

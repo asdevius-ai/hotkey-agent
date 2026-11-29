@@ -550,7 +550,19 @@ class App(QObject):
         win.raise_()
         win.activateWindow()
 
+    @staticmethod
+    def admin_mode_allowed() -> bool:
+        """Admin mode only for the installed build under Program Files (not user-writable), see README."""
+        if not getattr(sys, "frozen", False):
+            return False
+        exe = Path(sys.executable).resolve()
+        roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)")]
+        return any(r and exe.is_relative_to(Path(r).resolve()) for r in roots)
+
     def apply_config(self, new: Config) -> None:
+        if new.general.admin_mode and not self.cfg.general.admin_mode and not self.admin_mode_allowed():
+            new.general.admin_mode = False
+            QMessageBox.warning(None, t("common.app_name"), t("settings.admin.not_allowed"))
         old, self.cfg = self.cfg, new
         config.save_config(new)
         setup_logging(new.logging)
@@ -681,13 +693,15 @@ def run(argv: list[str]) -> int:
         sock.flush()
         sock.waitForBytesWritten(300)
         return 0
+    cfg = config.load_config()
+    # Relaunch elevated BEFORE taking the single-instance name, so the elevated child does not find us.
+    if App.admin_mode_allowed() and admin_task.should_relaunch_elevated(cfg, argv) and admin_task.run_now():
+        return 0
+
     server = QLocalServer()
     QLocalServer.removeServer(name)
-    server.listen(name)
-
-    cfg = config.load_config()
-    if admin_task.should_relaunch_elevated(cfg, argv) and admin_task.run_now():
-        return 0
+    if not server.listen(name):
+        log.warning("single-instance server could not listen")
 
     app = App(qapp, argv)
 

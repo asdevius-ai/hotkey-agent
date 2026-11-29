@@ -98,7 +98,23 @@ function New-ChildProcess {
         $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding $false
         $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding $false
     }
-    return [System.Diagnostics.Process]::Start($psi)
+    # Windows PowerShell (.NET Framework) creates the child's stdin writer with Console.InputEncoding and
+    # AutoFlush, which sends a UTF-8 BOM right at start when the console code page is 65001. A BOM in
+    # front of the first JSON-RPC line is a parse error, so start the child with a BOM-less encoding.
+    $oldIn = $null
+    if ($Stdio) {
+        try {
+            $oldIn = [Console]::InputEncoding
+            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
+        } catch {
+            $oldIn = $null  # no console (some CI hosts): nothing to switch
+        }
+    }
+    try {
+        return [System.Diagnostics.Process]::Start($psi)
+    } finally {
+        if ($oldIn) { try { [Console]::InputEncoding = $oldIn } catch { } }
+    }
 }
 
 function Stop-Child([System.Diagnostics.Process]$Proc) {
@@ -123,18 +139,20 @@ function Test-ProxySmoke([string]$HomeDir) {
     $p = New-ChildProcess -Exe $exe -Arguments '' -HomeDir $HomeDir -Stdio
     $stderr = $p.StandardError.ReadToEndAsync()
     try {
-        $p.StandardInput.NewLine = "`n"
-        $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"build-smoke","version":"0"}}}')
-        $p.StandardInput.Flush()
+        # Own BOM-less UTF-8 writer, independent of the console code page (see New-ChildProcess).
+        $stdin = New-Object System.IO.StreamWriter($p.StandardInput.BaseStream, (New-Object System.Text.UTF8Encoding $false))
+        $stdin.NewLine = "`n"
+        $stdin.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"build-smoke","version":"0"}}}')
+        $stdin.Flush()
         $init = Read-JsonLine $p 10000
         if ($init.id -ne 1 -or $init.result.serverInfo.name -ne 'hk') { throw 'hk-mcp-proxy: unexpected initialize reply' }
-        $p.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
-        $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')
-        $p.StandardInput.Flush()
+        $stdin.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        $stdin.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')
+        $stdin.Flush()
         $list = Read-JsonLine $p 10000
         $names = @($list.result.tools | ForEach-Object { $_.name })
         if ($list.id -ne 2 -or $names -notcontains 'AskUser') { throw 'hk-mcp-proxy: tools/list has no AskUser' }
-        $p.StandardInput.Close()
+        $stdin.Close()
         if (-not $p.WaitForExit(10000)) { throw 'hk-mcp-proxy did not exit within 10 s after stdin was closed' }
         $p.WaitForExit()
         if ($p.ExitCode -ne 0) { throw "hk-mcp-proxy exited with code $($p.ExitCode)" }
@@ -224,7 +242,8 @@ try {
     Write-Step 'Inno Setup'
     $iscc = Find-Iscc
     if ($iscc) {
-        Invoke-Native $iscc @('/Qp', "/DAppVersion=$version", (Join-Path $Root 'packaging\hotkey-agent.iss'))
+        $fileVersion = ($version -split '[-+]')[0]
+        Invoke-Native $iscc @('/Qp', "/DAppVersion=$version", "/DAppFileVersion=$fileVersion", (Join-Path $Root 'packaging\hotkey-agent.iss'))
         $setup = Join-Path $Dist "hotkey-agent-setup-$version.exe"
         if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "installer not found: $setup" }
         Write-Host "installer: $(Split-Path -Leaf $setup)"

@@ -31,6 +31,10 @@ def win(app, store):
     w = SettingsWindow(Config(), store)
     yield w
     w.close()
+    # Destroy the C++ object while QApplication is alive; GC at interpreter exit would crash (0xC0000005).
+    w.deleteLater()
+    QApplication.sendPostedEvents(None, 0)
+    QApplication.processEvents()
 
 
 def test_loads_values(win):

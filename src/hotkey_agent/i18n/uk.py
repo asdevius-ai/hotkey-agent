@@ -190,6 +190,8 @@ STRINGS: dict[str, str] = {
     "settings.history.clear_confirm": "Видалити всю історію запитів? Це не можна скасувати.",
     "settings.logging.open_dir": "Відкрити теку журналів",
     "settings.updates.check_now": "Перевірити зараз",
+    "island.show_full": "Показати повністю",
+    "island.show_less": "Згорнути",
     "history.column.answer": "Відповідь",
     "history.copy_answer": "Скопіювати",
     "history.tokens": "Токени: вхід {input}, вихід {output}",

@@ -32,33 +32,65 @@ PAUSE_TOOLS = frozenset({
     "Clipboard", "Process", "FileSystem", "Registry",
 })
 
-# PowerShell commands that need explicit user confirmation before they run (heuristic, case-insensitive).
-# The system prompt additionally tells the model to ask via AskUser before destructive actions.
-_DESTRUCTIVE_PS = re.compile(
-    r"(?ix)\b("
-    r"remove-item|rm|rmdir|del|erase|rd|clear-content|clear-recyclebin|format-volume|format|"
-    r"stop-process|kill|taskkill|stop-service|restart-service|set-service|"
-    r"stop-computer|restart-computer|shutdown|logoff|"
-    r"set-itemproperty|new-itemproperty|remove-itemproperty|reg|regedit|bcdedit|diskpart|"
-    r"set-executionpolicy|set-mppreference|netsh|net\s+user|net\s+localgroup|"
-    r"invoke-expression|iex|start-process\s+.*-verb\s+runas|"
-    r"send-mailmessage|invoke-webrequest|invoke-restmethod|iwr|irm|curl|wget|"
-    r"move-item|rename-item|set-content|out-file|add-content|copy-item"
-    r")\b"
+# Fail-closed policy: a PowerShell call runs WITHOUT confirmation only if every pipeline segment starts
+# with an allowlisted read-only cmdlet, or the whole script is a plain program/URL launch. Anything else
+# (unknown cmdlets, aliases, .NET calls, subexpressions, redirection, encoded commands, unknown argument
+# shape) needs an explicit "Так" in the island. The system prompt also tells the model to ask first.
+_PS_READONLY = frozenset({
+    "get-process", "get-childitem", "get-item", "get-itemproperty", "get-content", "get-date", "get-location",
+    "get-clipboard", "get-command", "get-help", "get-service", "get-computerinfo", "get-culture",
+    "get-volume", "get-psdrive", "get-ciminstance", "get-wmiobject", "get-startapps", "get-appxpackage",
+    "get-netadapter", "get-netipaddress", "get-host", "get-uptime", "get-member", "get-random",
+    "select-object", "where-object", "sort-object", "measure-object", "group-object", "format-table",
+    "format-list", "format-wide", "out-string", "convertto-json", "convertto-csv", "test-path",
+    "resolve-path", "split-path", "join-path", "write-output", "select-string", "test-connection",
+    "foreach-object",
+})
+_PS_FORBIDDEN = re.compile(
+    r"(?i)(\[[^\]]*\]\s*::|\$\(|@\(|`|>|<|&|\binvoke-|\biex\b|-enc|-encodedcommand|\bnew-object\b|"
+    r"\badd-type\b|-verb\b|\brunas\b|\bscriptblock\b|\{)"
 )
+_PS_LAUNCH = re.compile(
+    r"(?i)^\s*(start-process|start|saps)\s+(-filepath\s+)?(\"[^\"';|&$`]+\"|'[^\"';|&$`]+'|[\w.:/\\\-]+)"
+    r"(\s+-windowstyle\s+(normal|maximized|minimized))?\s*$"
+)
+_PS_ARG_KEYS = ("command", "script", "code", "cmd")
+_READ_MODES = frozenset({"read", "list", "search", "inspect", "info", "get", "query"})
+
+
+def _powershell_needs_confirm(script: str) -> bool:
+    script = script.strip()
+    if not script:
+        return True
+    if _PS_LAUNCH.match(script):
+        return False
+    if _PS_FORBIDDEN.search(script):
+        return True
+    for statement in re.split(r"[;\n\r]+", script):
+        for segment in statement.split("|"):
+            seg = segment.strip()
+            if not seg:
+                continue
+            first = seg.split()[0].lower()
+            if first not in _PS_READONLY:
+                return True
+    return False
 
 
 def is_destructive_call(tool: str, args: dict) -> bool:
-    """True when this tool call must be confirmed by the user in the island before it runs."""
+    """True when this tool call must be confirmed by the user in the island before it runs (fail closed)."""
+    if not isinstance(args, dict):
+        return tool in ("PowerShell", "Process", "FileSystem", "Registry")
     if tool == "PowerShell":
-        cmd = str(args.get("command") or args.get("script") or "")
-        return bool(_DESTRUCTIVE_PS.search(cmd))
-    if tool == "Process":
-        mode = str(args.get("mode") or args.get("action") or "").lower()
-        return mode not in ("", "list")
-    if tool in ("FileSystem", "Registry"):
-        mode = str(args.get("mode") or args.get("action") or "").lower()
-        return mode not in ("read", "list", "search", "inspect", "info", "get")
+        scripts = [args[k] for k in _PS_ARG_KEYS if isinstance(args.get(k), str)]
+        if len(scripts) != 1:
+            return True  # unknown or ambiguous argument shape
+        return _powershell_needs_confirm(scripts[0])
+    if tool in ("Process", "FileSystem", "Registry"):
+        mode = str(args.get("mode") or args.get("action") or args.get("operation") or "").lower()
+        if mode not in _READ_MODES:
+            return True
+        return any(k in args for k in ("kill", "delete", "write", "force"))
     return False
 
 

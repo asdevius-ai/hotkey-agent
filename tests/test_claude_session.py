@@ -1,7 +1,7 @@
 import contextlib
-import ctypes
 import json
 import logging
+import os
 import queue
 import sys
 import time
@@ -11,7 +11,7 @@ import psutil
 import pytest
 
 from hotkey_agent import claude_session as cs
-from hotkey_agent import paths, tool_policy
+from hotkey_agent import paths, procutil, tool_policy
 from hotkey_agent.claude_session import Busy, SessionManager
 from hotkey_agent.config import Config
 from hotkey_agent.events import (
@@ -253,13 +253,6 @@ def test_system_prompt_file(home):
         assert needle in text
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Win32 job object")
-def test_job_struct_layout():
-    size = ctypes.sizeof(cs.JOBOBJECT_EXTENDED_LIMIT_INFORMATION)
-    assert size == (144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
-    assert cs.job_handle() is not None
-
-
 # ---------------------------------------------------------------------------------------------- with fake
 
 
@@ -313,13 +306,6 @@ def test_env_stripped_and_api_key_source_warning(make_mgr, home, monkeypatch):
     assert warn.state == "ready" and warn.detail == t("error.api_key_source", source="ANTHROPIC_API_KEY")
     assert json.loads(out.read_text()) == dict.fromkeys(
         ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"), False)
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Win32 job object")
-def test_child_in_job(make_mgr):
-    mgr, _ = make_mgr()
-    pid = mgr.process_pid("haiku")
-    assert pid and cs.is_process_in_job(pid)
 
 
 def test_answer_event_order(make_mgr):
@@ -478,30 +464,55 @@ def test_cancel_slow_task(make_mgr, monkeypatch):
     assert rec.finished("t2").status == "success"
 
 
-def test_cancel_hang_kills_whole_tree(make_mgr, monkeypatch):
-    # The fake's MCP "server" is a sleeping grandchild: the fake blocks in the handshake, like a stuck CLI.
+def wait_descendant(pid: int, needle: str) -> tuple[list[int], int]:
+    """Poll until a descendant of ``pid`` whose command line contains ``needle`` exists."""
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        procs = tree(pid)
+        for p in procs[1:]:
+            with contextlib.suppress(psutil.Error):
+                if needle in " ".join(psutil.Process(p).cmdline()).lower():
+                    return procs, p
+        time.sleep(0.05)
+    raise AssertionError(f"descendant {needle!r} did not start")
+
+
+def test_cancel_hang_kills_infra_tree(make_mgr, monkeypatch):
+    # The fake's MCP "server" is a sleeping python grandchild (infrastructure): the fake blocks in the
+    # handshake, like a stuck CLI. Cancel must kill claude and that grandchild.
     monkeypatch.setenv("FAKE_CLAUDE_USE_MCP", "1")
     monkeypatch.setenv("HK_PROXY_COMMAND", json.dumps([sys.executable, "-c", "import time; time.sleep(120)"]))
     mgr, rec = make_mgr()
-    pid = mgr.process_pid("haiku")
-    deadline = time.monotonic() + TIMEOUT
-    procs = tree(pid)
-    while time.monotonic() < deadline:
-        procs = tree(pid)
-        cmdlines = []
-        for p in procs:
-            with contextlib.suppress(psutil.Error):
-                cmdlines.append(" ".join(psutil.Process(p).cmdline()))
-        if any("time.sleep(120)" in c for c in cmdlines):
-            break
-        time.sleep(0.05)
-    else:
-        raise AssertionError("grandchild did not start")
+    procs, _ = wait_descendant(mgr.process_pid("haiku"), "time.sleep(120)")
     mgr.submit("t1", "[scenario:hang]", "haiku")
+    monkeypatch.delenv("FAKE_CLAUDE_USE_MCP")  # the restarted process gets no grandchild
     mgr.cancel("t1")
     fin = rec.finished("t1", timeout=5)
     assert fin.status == "stopped" and fin.short == t("error.killed")
     wait_gone(procs)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ping.exe as a stand-in user program")
+def test_cancel_leaves_user_program_running(make_mgr, monkeypatch):
+    # A program the agent opened for the user (stand-in: ping.exe, not in INFRA_PROCESS_NAMES) is a
+    # descendant of claude; cancel kills claude but must leave that program alone.
+    ping = str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "PING.EXE")
+    assert "ping.exe" not in procutil.INFRA_PROCESS_NAMES
+    monkeypatch.setenv("FAKE_CLAUDE_USE_MCP", "1")
+    monkeypatch.setenv("HK_PROXY_COMMAND", json.dumps([ping, "-n", "120", "127.0.0.1"]))
+    mgr, rec = make_mgr()
+    procs, user_pid = wait_descendant(mgr.process_pid("haiku"), "ping")
+    claude_pids = [p for p in procs if p != user_pid]
+    try:
+        mgr.submit("t1", "[scenario:hang]", "haiku")
+        monkeypatch.delenv("FAKE_CLAUDE_USE_MCP")
+        mgr.cancel("t1")
+        assert rec.finished("t1", timeout=5).status == "stopped"
+        wait_gone(claude_pids)
+        assert _running(user_pid), "user program was killed"
+    finally:
+        with contextlib.suppress(psutil.Error):
+            psutil.Process(user_pid).kill()
 
 
 def test_rotation_after_max_tasks(make_mgr):

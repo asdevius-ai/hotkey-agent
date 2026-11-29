@@ -5,17 +5,16 @@ stdout). One task runs at a time across all models. Events for the app/UI are de
 ``sink`` callback by ONE dispatcher thread, in the order the session state changed; the sink is never
 called while the session lock is held, so it may call back into the manager (e.g. ``submit``).
 
-Children are created with ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`` and put into one Win32 Job
-Object with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` (the handle stays open for the GUI's lifetime), so a
-GUI crash leaves no orphaned claude / proxy / windows-mcp processes. To avoid a race where the child
-spawns grandchildren before it is in the job, it is created suspended, assigned, then resumed.
+Children are created with ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`` and no Job Object. Every kill
+(cancel, crash cleanup, rotation, shutdown) goes through ``procutil.kill_infra_tree``: only the agent's own
+plumbing (claude, proxy, uv, python, windows-mcp, ...) is killed, never programs the agent opened for the
+user (they are descendants of windows-mcp and may hold unsaved data).
 """
 
 from __future__ import annotations
 
 import collections
 import contextlib
-import ctypes
 import json
 import logging
 import os
@@ -34,7 +33,7 @@ from typing import Any
 
 import psutil
 
-from hotkey_agent import paths, tool_policy
+from hotkey_agent import paths, procutil, tool_policy
 from hotkey_agent.config import Config
 from hotkey_agent.events import (
     RateLimitInfo,
@@ -281,208 +280,19 @@ def first_sentence(text: str, limit: int = SHORT_MAX) -> str:
     return s
 
 
-# ---------------------------------------------------------------------------------------------- Win32 job
-
-_CREATE_SUSPENDED = 0x00000004
-_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9  # JobObjectExtendedLimitInformation
-_PROCESS_TERMINATE = 0x0001
-_PROCESS_SET_QUOTA = 0x0100
-_THREAD_SUSPEND_RESUME = 0x0002
-_RESUME_FAILED = 0xFFFFFFFF
-
-
-class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):  # noqa: N801 (Win32 name)
-    _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_int64),  # LARGE_INTEGER
-        ("PerJobUserTimeLimit", ctypes.c_int64),
-        ("LimitFlags", ctypes.c_uint32),  # DWORD
-        ("MinimumWorkingSetSize", ctypes.c_size_t),  # SIZE_T
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", ctypes.c_uint32),
-        ("Affinity", ctypes.c_size_t),  # ULONG_PTR
-        ("PriorityClass", ctypes.c_uint32),
-        ("SchedulingClass", ctypes.c_uint32),
-    ]
-
-
-class IO_COUNTERS(ctypes.Structure):  # noqa: N801
-    _fields_ = [(n, ctypes.c_uint64) for n in (
-        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-
-class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):  # noqa: N801
-    _fields_ = [
-        ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
-        ("IoInfo", IO_COUNTERS),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
-    ]
-
-
-_k32_lock = threading.Lock()
-_k32_dll: Any = None
-_job: int | None = None
-_job_failed = False
-
-
-def _kernel32() -> Any:
-    global _k32_dll
-    with _k32_lock:
-        if _k32_dll is None:
-            from ctypes import wintypes
-
-            k = ctypes.WinDLL("kernel32", use_last_error=True)  # own instance: own argtypes
-            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-            k.CreateJobObjectW.restype = wintypes.HANDLE
-            k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
-                                                  wintypes.DWORD]
-            k.SetInformationJobObject.restype = wintypes.BOOL
-            k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-            k.AssignProcessToJobObject.restype = wintypes.BOOL
-            k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
-            k.IsProcessInJob.restype = wintypes.BOOL
-            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k.OpenProcess.restype = wintypes.HANDLE
-            k.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k.OpenThread.restype = wintypes.HANDLE
-            k.ResumeThread.argtypes = [wintypes.HANDLE]
-            k.ResumeThread.restype = wintypes.DWORD
-            k.CloseHandle.argtypes = [wintypes.HANDLE]
-            k.CloseHandle.restype = wintypes.BOOL
-            _k32_dll = k
-        return _k32_dll
-
-
-def job_handle() -> int | None:
-    """The process-wide kill-on-close Job Object (created once, never closed), or None if unavailable."""
-    global _job, _job_failed
-    if sys.platform != "win32":
-        return None
-    k = _kernel32()
-    with _k32_lock:
-        if _job is not None or _job_failed:
-            return _job
-        h = k.CreateJobObjectW(None, None)
-        if not h:
-            _job_failed = True
-            log.warning("CreateJobObjectW failed (error %d)", ctypes.get_last_error())
-            return None
-        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not k.SetInformationJobObject(h, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                                         ctypes.byref(info), ctypes.sizeof(info)):
-            log.warning("SetInformationJobObject failed (error %d)", ctypes.get_last_error())
-            k.CloseHandle(h)
-            _job_failed = True
-            return None
-        _job = int(h)
-        return _job
-
-
-def _assign_to_job(job: int, pid: int) -> bool:
-    k = _kernel32()
-    hp = k.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
-    if not hp:
-        log.warning("OpenProcess for the job failed (error %d)", ctypes.get_last_error())
-        return False
-    try:
-        if not k.AssignProcessToJobObject(job, hp):
-            log.warning("AssignProcessToJobObject failed (error %d)", ctypes.get_last_error())
-            return False
-        return True
-    finally:
-        k.CloseHandle(hp)
-
-
-def _resume_process(pid: int) -> bool:
-    """Resume the threads of a process created with CREATE_SUSPENDED (documented OpenThread/ResumeThread)."""
-    k = _kernel32()
-    try:
-        threads = psutil.Process(pid).threads()
-    except psutil.Error:
-        return False
-    resumed = False
-    for th in threads:
-        ht = k.OpenThread(_THREAD_SUSPEND_RESUME, False, th.id)
-        if not ht:
-            continue
-        try:
-            if k.ResumeThread(ht) != _RESUME_FAILED:
-                resumed = True
-        finally:
-            k.CloseHandle(ht)
-    return resumed
-
-
-def is_process_in_job(pid: int) -> bool:
-    """Diagnostics/tests: is ``pid`` inside our job object."""
-    job = job_handle()
-    if job is None:
-        return False
-    from ctypes import wintypes
-
-    k = _kernel32()
-    hp = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not hp:
-        return False
-    try:
-        result = wintypes.BOOL(False)
-        return bool(k.IsProcessInJob(hp, job, ctypes.byref(result))) and bool(result.value)
-    finally:
-        k.CloseHandle(hp)
-
-
-def kill_process_tree(pid: int, timeout: float = 3.0, extra: list[psutil.Process] | None = None) -> None:
-    """Kill ``pid`` and all its descendants (children first), plus ``extra`` (an earlier snapshot)."""
-    procs: list[psutil.Process] = list(extra or [])
-    try:
-        parent = psutil.Process(pid)
-    except psutil.Error:
-        parent = None
-    if parent is not None:
-        with contextlib.suppress(psutil.Error):
-            procs.extend(parent.children(recursive=True))
-        procs.append(parent)
-    seen: set[int] = set()
-    unique: list[psutil.Process] = []
-    for p in procs:
-        if p.pid not in seen:
-            seen.add(p.pid)
-            unique.append(p)
-    for p in unique:
-        with contextlib.suppress(psutil.Error):
-            p.kill()
-    with contextlib.suppress(psutil.Error):
-        psutil.wait_procs(unique, timeout=timeout)
+# ---------------------------------------------------------------------------------------------- spawn
 
 
 def _popen(argv: list[str], env: dict[str, str], cwd: Path) -> subprocess.Popen:
+    """Plain Popen: no console window, own process group, NO job object (ARCHITECTURE §1).
+
+    A GUI crash closes our pipe ends; claude exits on stdin EOF and the proxy cleans up its upstream.
+    """
     flags = 0
-    job = None
     if sys.platform == "win32":
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-        job = job_handle()
-        if job is not None:
-            flags |= _CREATE_SUSPENDED
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             cwd=str(cwd), env=env, creationflags=flags)
-    if job is not None:
-        try:
-            _assign_to_job(job, proc.pid)
-        finally:
-            if not _resume_process(proc.pid):
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                proc.wait(timeout=5)
-                for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                    with contextlib.suppress(OSError):
-                        pipe.close()  # type: ignore[union-attr]
-                raise OSError("could not resume the claude process")
-    return proc
 
 
 # ---------------------------------------------------------------------------------------------- process
@@ -550,6 +360,8 @@ class ClaudeProcess:
                 self.kill()
                 rc = self.popen.poll()
             self._close_stdin()
+            # Crash cleanup, best effort: infrastructure left behind by a dead claude (never user programs).
+            procutil.kill_infra_tree(self.pid, timeout=1.0)
             try:
                 self._on_exit(self, rc)
             except Exception:
@@ -589,17 +401,17 @@ class ClaudeProcess:
             with self._write_lock, contextlib.suppress(OSError, ValueError):
                 self.popen.stdin.close()
 
-    def _snapshot_children(self) -> list[psutil.Process]:
+    def _snapshot_infra(self) -> list[psutil.Process]:
         try:
-            return psutil.Process(self.pid).children(recursive=True)
+            return procutil.infra_tree(self.pid)[1:]
         except psutil.Error:
             return []
 
     def kill(self) -> None:
-        """Kill the whole tree now (the job is shared, so TerminateJobObject is not an option)."""
+        """Kill this process and its infrastructure descendants now (user programs are left alone)."""
         if self.popen is None:
             return
-        kill_process_tree(self.pid)
+        procutil.kill_infra_tree(self.pid)
         with contextlib.suppress(OSError):
             self.popen.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -610,11 +422,16 @@ class ClaudeProcess:
         """Graceful: close stdin, wait up to ``grace`` seconds, then kill whatever is left of the tree."""
         if self.popen is None:
             return
-        kids = self._snapshot_children()
+        infra = self._snapshot_infra()  # taken first: once claude exits its children cannot be found
         self._close_stdin()
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.popen.wait(timeout=grace)
-        kill_process_tree(self.pid, extra=kids)
+        procutil.kill_infra_tree(self.pid)
+        for p in reversed(infra):  # leftovers of the snapshot (all infrastructure by construction)
+            with contextlib.suppress(psutil.Error):
+                p.kill()
+        with contextlib.suppress(Exception):
+            psutil.wait_procs(infra, timeout=3)
         with contextlib.suppress(OSError):
             self.popen.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -715,7 +532,8 @@ class SessionManager:
             proc.kill()  # the reader then reports the exit -> task error + restart
 
     def cancel(self, task_id: str, reason: str = "killed") -> None:
-        """Kill the running task's process tree, emit TaskFinished(stopped), restart in the background."""
+        """Kill the task's claude process and its infrastructure descendants (procutil.kill_infra_tree),
+        emit TaskFinished(stopped), restart in the background. Programs opened for the user stay open."""
         with self._lock:
             task = self._task
             if task is None or task.task_id != task_id or task.cancelled:

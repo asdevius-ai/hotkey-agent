@@ -62,7 +62,7 @@ function Get-AppVersion {
     $m = Select-String -Path $init -Pattern '^__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
     if (-not $m) { throw "cannot read __version__ from $init" }
     $v = $m.Matches[0].Groups[1].Value
-    if ($v -notmatch '^\d+\.\d+\.\d+([-+.][0-9A-Za-z.-]+)?$') { throw "unexpected version format: $v" }
+    if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') { throw "unexpected version format: $v" }
     return $v
 }
 

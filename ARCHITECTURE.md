@@ -331,7 +331,9 @@ class FastPath:
 @dataclass class Macro: name; kind: Literal["replay","prompt"]; command: str; actions: list[Action]; created: str
 def classify(tool_calls: list[dict]) -> tuple[Literal["replay","prompt"], list[Action]]
 class MacroStore:  list(), get(name), save(m), rename(old,new), delete(name), find_by_invocation(text)
-def replay(m: Macro, execute=actions.execute) -> tuple[bool, str]   # False -> caller falls back to LLM(m.command)
+def replay(m: Macro, execute=actions.execute, should_stop=None) -> ReplayResult  # (ok, message, steps_done, stopped)
+# caller: stopped -> no fallback; not ok and steps_done == 0 -> LLM(m.command); not ok and steps_done > 0 ->
+# LLM with "кроки вже виконано: ..." so steps are not repeated. FastPath.match must run in a worker thread.
 ```
 fast_path.toml rule format:
 ```toml

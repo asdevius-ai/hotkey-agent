@@ -16,6 +16,8 @@ import re
 import socket
 import struct
 import subprocess
+import time
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener
@@ -27,9 +29,12 @@ log = logging.getLogger(__name__)
 
 LOCAL_HOST = "127.0.0.1"
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+PAGE_TEXT_MAX = 20000  # BrowserText never returns more characters than this
+PAGE_TEXT_DEFAULT = 8000
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _BROWSER_EXES = {"chrome": "chrome.exe", "msedge": "msedge.exe", "brave": "brave.exe"}
+BROWSERS: tuple[str, ...] = tuple(_BROWSER_EXES)  # ids accepted by launch_with_debug_port
 
 
 class CdpError(Exception):
@@ -207,8 +212,9 @@ class _WebSocket:
                 return msg.decode("utf-8")
 
 
-def _call(cfg: Any, target_id: str, calls: list[tuple[str, dict]], timeout: float = 5) -> list[dict]:
-    """Run CDP commands in order on one target; returns the `result` of each."""
+@contextlib.contextmanager
+def _session(cfg: Any, target_id: str, timeout: float = 5) -> Iterator[Callable[[str, dict], dict]]:
+    """One WebSocket connection to a target; yields ``command(method, params) -> result``."""
     if not isinstance(target_id, str) or not _ID_RE.match(target_id):
         raise CdpError("invalid target id")
     port = _port(cfg)
@@ -216,21 +222,33 @@ def _call(cfg: Any, target_id: str, calls: list[tuple[str, dict]], timeout: floa
     if target is None:
         raise CdpError("target not found")
     ws = _WebSocket.connect(str(target.get("webSocketDebuggerUrl", "")), port, timeout)
+    counter = [0]
+
+    def command(method: str, params: dict) -> dict:
+        counter[0] += 1
+        i = counter[0]
+        ws.send_text(json.dumps({"id": i, "method": method, "params": params}))
+        deadline = time.monotonic() + timeout
+        while True:
+            if time.monotonic() > deadline:
+                raise CdpError("no reply in time")
+            msg = json.loads(ws.recv_text())
+            if not isinstance(msg, dict) or msg.get("id") != i:
+                continue  # event or unrelated
+            if "error" in msg:
+                raise CdpError(str(msg["error"]))
+            return msg.get("result") or {}
+
     try:
-        results = []
-        for i, (method, params) in enumerate(calls, start=1):
-            ws.send_text(json.dumps({"id": i, "method": method, "params": params}))
-            while True:
-                msg = json.loads(ws.recv_text())
-                if msg.get("id") != i:
-                    continue  # event or unrelated
-                if "error" in msg:
-                    raise CdpError(str(msg["error"]))
-                results.append(msg.get("result") or {})
-                break
-        return results
+        yield command
     finally:
         ws.close()
+
+
+def _call(cfg: Any, target_id: str, calls: list[tuple[str, dict]], timeout: float = 5) -> list[dict]:
+    """Run CDP commands in order on one target; returns the `result` of each."""
+    with _session(cfg, target_id, timeout) as command:
+        return [command(method, params) for method, params in calls]
 
 
 def _eval_value(cfg: Any, target_id: str, expression: str) -> Any:
@@ -267,24 +285,60 @@ def click_selector(cfg: Any, target_id: str, css_selector: str) -> bool:
         return False
 
 
-def type_into_selector(cfg: Any, target_id: str, css_selector: str, text: str) -> bool:
-    focus = (
+# JS predicate: element `e` is a password field (type=password or an autocomplete password hint).
+_IS_PASSWORD_JS = (
+    "(e instanceof HTMLInputElement&&(String(e.type).toLowerCase()==='password'"
+    "||/password/i.test(String(e.autocomplete||''))))"
+)
+
+
+def is_password_field(cfg: Any, target_id: str, css_selector: str) -> bool | None:
+    """True / False for the element matched by the selector; None when unknown (no element, error)."""
+    expr = (
         f"(()=>{{const e=document.querySelector({json.dumps(css_selector)});"
-        "if(!e)return false;e.focus();return document.activeElement===e}})()"
+        f"if(!e)return null;return {_IS_PASSWORD_JS}}})()"
     )
     try:
-        res = _call(
-            cfg,
-            target_id,
-            [
-                ("Runtime.evaluate", {"expression": focus, "returnByValue": True}),
-                ("Input.insertText", {"text": text}),
-            ],
-        )
+        val = _eval_value(cfg, target_id, expr)
+    except (OSError, ValueError, CdpError) as exc:
+        log.debug("cdp is_password_field failed: %s", exc)
+        return None
+    return val if isinstance(val, bool) else None
+
+
+def type_into_selector(cfg: Any, target_id: str, css_selector: str, text: str,
+                       allow_password: bool = False) -> bool:
+    """Focus the element, then insert the text. Nothing is inserted unless the element really got the
+    focus; a password field is refused unless ``allow_password`` (checked in the same step as the focus,
+    so a page that swaps the field in between cannot get the text)."""
+    focus = (
+        f"(()=>{{const e=document.querySelector({json.dumps(css_selector)});"
+        "if(!e)return false;e.focus();if(document.activeElement!==e)return false;"
+        f"if(!{json.dumps(bool(allow_password))}&&{_IS_PASSWORD_JS})return 'password';return true}})()"
+    )
+    try:
+        with _session(cfg, target_id) as command:
+            res = command("Runtime.evaluate", {"expression": focus, "returnByValue": True})
+            if "exceptionDetails" in res or (res.get("result") or {}).get("value") is not True:
+                return False
+            command("Input.insertText", {"text": text})
     except (OSError, ValueError, CdpError) as exc:
         log.debug("cdp type_into_selector failed: %s", exc)
         return False
-    return (res[0].get("result") or {}).get("value") is True
+    return True
+
+
+# ---------------------------------------------------------------- tool output as data
+
+DATA_OPEN = "<<<"
+DATA_CLOSE = ">>>"
+
+
+def format_as_data(label: str, text: str, truncated: bool = False) -> str:
+    """Page-controlled text for the model, fenced and marked as DATA (same notice as the context block)."""
+    body = text.replace(DATA_OPEN, "<<​<").replace(DATA_CLOSE, ">>​>")
+    mark = f" {t('context.truncated')}" if truncated else ""
+    return f"{t('context.data_notice')}\n\n{label}{mark}:\n{DATA_OPEN}\n{body}\n{DATA_CLOSE}"
 
 
 # ---------------------------------------------------------------- launching
@@ -316,25 +370,32 @@ def build_launch_argv(exe_path: str, cfg: Any) -> list[str]:
     ]
 
 
+def browser_label(browser: str) -> str:
+    """Display name of a browser id from BROWSERS (the id itself when unknown)."""
+    key = str(browser).lower()
+    return t(f"cdp.browser.{key}") if key in _BROWSER_EXES else str(browser)
+
+
 def launch_with_debug_port(browser: str, cfg: Any) -> tuple[bool, str]:
     """Start a browser with a debug port. Call ONLY from an explicit user action in settings."""
     exe = _BROWSER_EXES.get(str(browser).lower())
     if exe is None:
         return False, t("cdp.launch.unknown_browser")
+    name = browser_label(browser)
     try:
         port = _port(cfg)
     except CdpError:
         return False, t("cdp.launch.bad_port")
     path = _app_path(exe)
     if not path:
-        return False, t("cdp.launch.not_found", browser=browser)
+        return False, t("cdp.launch.not_found", browser=name)
     try:
         argv = build_launch_argv(path, cfg)
         subprocess.Popen(argv, close_fds=True)
     except (OSError, ValueError) as exc:
-        log.warning("cdp launch failed: %s", exc)
-        return False, t("cdp.launch.failed", browser=browser)
-    return True, t("cdp.launch.ok", browser=browser, port=port)
+        log.warning("cdp launch failed: %s", type(exc).__name__)
+        return False, t("cdp.launch.failed", browser=name)
+    return True, t("cdp.launch.ok", browser=name, port=port)
 
 
 # ---------------------------------------------------------------- MCP tool metadata
@@ -357,7 +418,8 @@ CDP_TOOLS: list[dict] = [
             "type": "object",
             "properties": {
                 "target_id": _TARGET,
-                "max_chars": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 8000},
+                "max_chars": {"type": "integer", "minimum": 1, "maximum": PAGE_TEXT_MAX,
+                              "default": PAGE_TEXT_DEFAULT},
             },
             "required": ["target_id"],
             "additionalProperties": False,

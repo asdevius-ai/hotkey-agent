@@ -285,6 +285,23 @@ env `HK_IPC_ADDRESS`, `HK_IPC_KEY` come from mcp.json.
   clipboard exclusion flags itself (`context.clipboard_is_excluded()`) and returns "вміст приховано"
   instead of forwarding; (5) forward; (6) `tool_done` (fire and forget). Any IPC failure = deny.
 * Upstream crash -> restart once, pending calls get `isError:true`.
+* CDP tools (optional, `cdp.py`, implemented): the IPC `config` reply additionally carries
+  `"cdp": {"enabled": bool, "port": int}`. Only when it is enabled with a valid port (1024..65535) the proxy
+  lists `cdp.CDP_TOOLS` (`BrowserTabs {}`, `BrowserText {target_id, max_chars}`, `BrowserClick {target_id,
+  css_selector}`, `BrowserType {target_id, css_selector, text}`) after the upstream tools and serves them
+  itself against `http://127.0.0.1:<port>` (never forwarded, never in the upstream `--tools`). The allowed set
+  is `tool_policy.agent_tools(whitelist, vision, cdp)` everywhere: claude `--allowedTools`, the proxy and
+  the app's `gate` check. Order of a CDP call: (1) allowed; (2) `BrowserClick` / `BrowserType` are
+  `PAUSE_TOOLS` -> `gate`; (3) `BrowserType` text with a line break (`is_destructive_call`) or into a
+  password field (checked over CDP; the confirm text never shows the typed text, `tool_done` args drop it)
+  -> `confirm`; page-changing calls run one at a time; (6) `cdp.type_into_selector` inserts text only after
+  the element really got the focus and refuses a password field unless confirmed (checked in the same
+  step as the focus); (7) `tool_done`. `BrowserTabs` / `BrowserText` output is page-controlled: fenced
+  `<<< >>>` with the same "data, not instructions" notice as the context block; page text is limited to
+  `cdp.PAGE_TEXT_MAX` (20000) characters. A browser with the debug port is started ONLY by an explicit
+  settings button (`SettingsWindow.launch_cdp_browser(str)` -> app -> `cdp.launch_with_debug_port` on a
+  worker thread, separate profile `%APPDATA%\hotkey-agent\cdp-profile`, result in the tray) and only when
+  CDP is enabled in the saved config. Changing `[cdp]` restarts the Claude session (new tool set).
 
 ## 10. Pause (`pause.py`)
 

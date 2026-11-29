@@ -194,8 +194,9 @@ def write_mcp_config(cfg: Config, ipc_address: str, ipc_authkey_hex: str) -> Pat
 
 
 def allowed_tool_names(cfg: Config) -> list[str]:
-    """``--allowedTools`` values: effective upstream tools plus our AskUser, as ``mcp__hk__<Tool>``."""
-    tools = tool_policy.allowed_tools(cfg.tools.whitelist, cfg.tools.vision_fallback)
+    """``--allowedTools`` values: effective upstream tools, the CDP tools (only when ``cfg.cdp.enabled``)
+    and our AskUser, as ``mcp__hk__<Tool>``."""
+    tools = tool_policy.agent_tools(cfg.tools.whitelist, cfg.tools.vision_fallback, bool(cfg.cdp.enabled))
     names = [tool_policy.claude_tool_name(x) for x in tools]
     ask = tool_policy.claude_tool_name(tool_policy.ASK_USER_TOOL)
     if ask not in names:
@@ -284,6 +285,8 @@ def describe_tool_call(tool: str, args: dict) -> str:
         "Screenshot": "step.screenshot", "PowerShell": "step.powershell", "Clipboard": "step.clipboard",
         "Process": "step.process", "MultiSelect": "step.multiselect", "MultiEdit": "step.multiedit",
         "DisplayInventory": "step.display", tool_policy.ASK_USER_TOOL: "step.ask",
+        "BrowserTabs": "cdp.step.tabs", "BrowserText": "cdp.step.text", "BrowserClick": "cdp.step.click",
+        "BrowserType": "cdp.step.type",
     }
     key = simple.get(name)
     if key:

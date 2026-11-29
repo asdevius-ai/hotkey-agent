@@ -164,7 +164,7 @@ class AgentControl:
         tool = msg.get("tool")
         with self._lock:
             cfg = self._cfg
-        allowed = tool_policy.allowed_tools(cfg.tools.whitelist, cfg.tools.vision_fallback)
+        allowed = tool_policy.agent_tools(cfg.tools.whitelist, cfg.tools.vision_fallback, bool(cfg.cdp.enabled))
         if not isinstance(tool, str) or tool not in allowed:
             return {"allow": False, "reason": "not_allowed"}
         task_id, reason = self._active()
@@ -254,4 +254,5 @@ class AgentControl:
             "vision": bool(cfg.tools.vision_fallback),
             "windows_mcp_version": cfg.tools.windows_mcp_version,
             "uvx": list(cfg.general.uvx_command),
+            "cdp": {"enabled": bool(cfg.cdp.enabled), "port": int(cfg.cdp.port)},
         }

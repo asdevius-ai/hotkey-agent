@@ -221,3 +221,27 @@ def test_clear_history_needs_confirm(win, monkeypatch):
     monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes))
     win.clear_history_button.click()
     assert fired == [1]
+
+
+def test_cdp_launch_buttons_emit_browser_id(win):
+    from hotkey_agent.i18n import t
+
+    assert set(win.cdp_launch_buttons) == {"chrome", "msedge", "brave"}
+    assert win.cdp_launch_buttons["msedge"].text() == t("cdp.browser.msedge")
+    assert "ще не підключено" not in t("settings.cdp.details")
+    got = []
+    win.launch_cdp_browser.connect(got.append)
+    assert not win.cdp_enabled.isChecked()
+    assert not any(b.isEnabled() for b in win.cdp_launch_buttons.values())   # CDP off: buttons off
+    win.cdp_launch_buttons["chrome"].click()
+    assert got == []
+    win.cdp_enabled.setChecked(True)
+    for browser in ("chrome", "msedge", "brave"):
+        win.cdp_launch_buttons[browser].click()
+    assert got == ["chrome", "msedge", "brave"]
+    cfg = Config()
+    win.load(cfg)
+    assert not win.cdp_launch_buttons["brave"].isEnabled()
+    cfg.cdp.enabled = True
+    win.load(cfg)
+    assert win.cdp_launch_buttons["brave"].isEnabled()

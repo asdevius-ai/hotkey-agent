@@ -166,6 +166,18 @@ def test_build_argv_flags(home):
     assert "mcp__hk__Screenshot" in cs.build_argv(cfg, "haiku", Path("m"), Path("s"))
 
 
+def test_allowed_tools_include_cdp_only_when_enabled(home):
+    cfg = Config()
+    browser = {tool_policy.claude_tool_name(x) for x in tool_policy.CDP_TOOLS}
+    assert len(browser) == 4
+    assert not browser & set(cs.allowed_tool_names(cfg))
+    cfg.cdp.enabled = True
+    names = cs.allowed_tool_names(cfg)
+    assert browser <= set(names) and names[-1] == "mcp__hk__AskUser"
+    assert browser <= set(cs.build_argv(cfg, "haiku", Path("m"), Path("s")))
+    assert cs.describe_tool_call("mcp__hk__BrowserClick", {}) == t("cdp.step.click")
+
+
 def test_child_env_strips_api_keys():
     env = cs.child_env({"ANTHROPIC_API_KEY": "x", "anthropic_auth_token": "y", "CLAUDE_CODE_USE_BEDROCK": "1",
                         "CLAUDE_CODE_USE_VERTEX": "1", "PATH": "p", "MCP_TIMEOUT": "5"})

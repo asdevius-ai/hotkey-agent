@@ -26,10 +26,17 @@ DEFAULT_WHITELIST: tuple[str, ...] = (
 # Only allowed when the user enabled the screenshot/vision fallback.
 VISION_TOOLS = frozenset({"Screenshot"})
 
+# Optional Chromium/Electron tools served by the proxy itself via cdp.py (never forwarded upstream).
+# Allowed only when cfg.cdp.enabled. Must match the names in cdp.CDP_TOOLS.
+CDP_TOOLS: tuple[str, ...] = ("BrowserTabs", "BrowserText", "BrowserClick", "BrowserType")
+# BrowserType text containing any of these needs confirmation (CR, LF, and the Unicode line/paragraph
+# separators that some editors treat as a new line).
+LINE_BREAKS = ("\r", "\n", " ", " ")
+
 # Tools that act on the desktop / system: blocked while paused, denied after cancel / kill-switch.
 PAUSE_TOOLS = frozenset({
     "Click", "Type", "Scroll", "Move", "Shortcut", "MultiSelect", "MultiEdit", "App", "PowerShell",
-    "Clipboard", "Process", "FileSystem", "Registry",
+    "Clipboard", "Process", "FileSystem", "Registry", "BrowserClick", "BrowserType",
 })
 
 # Fail-closed allowlist policy. A PowerShell call runs WITHOUT confirmation only if:
@@ -121,6 +128,11 @@ def is_destructive_call(tool: str, args: dict) -> bool:
         if mode not in ("launch", "resize", "switch") or args.get("executable") or args.get("args"):
             return True
         return mode == "launch" and is_shell_program(str(args.get("name") or ""))
+    if tool == "BrowserType":
+        # A line break may submit a form / send a message. (Typing into a password field is detected by the
+        # proxy over CDP: it needs the live page.)
+        text = args.get("text")
+        return not isinstance(text, str) or any(c in text for c in LINE_BREAKS)
     if tool == "Shortcut":
         # Win+R (Run dialog) and Win+X (power-user menu) lead straight to command execution.
         keys = str(args.get("shortcut") or "").lower().replace(" ", "")
@@ -139,10 +151,18 @@ STRIP_ARGS: dict[str, tuple[str, ...]] = {"Snapshot": ("save_path",), "Screensho
 
 
 def allowed_tools(whitelist: list[str] | tuple[str, ...], vision: bool) -> list[str]:
-    """Effective upstream tool set (without AskUser)."""
+    """Effective upstream tool set (without AskUser and the proxy's own CDP tools)."""
     tools = [t for t in whitelist if t in KNOWN_UPSTREAM_TOOLS and t not in VISION_TOOLS]
     if vision:
         tools += sorted(VISION_TOOLS)
+    return tools
+
+
+def agent_tools(whitelist: list[str] | tuple[str, ...], vision: bool, cdp: bool) -> list[str]:
+    """Every tool the agent may call besides AskUser: upstream tools plus, when enabled, the CDP tools."""
+    tools = allowed_tools(whitelist, vision)
+    if cdp:
+        tools += [t for t in CDP_TOOLS if t not in tools]
     return tools
 
 

@@ -208,6 +208,26 @@ def test_config_and_unknown_op(h: Harness) -> None:
     assert "error" in h.ctl.handle({})
 
 
+def test_cdp_tools_gated_only_when_enabled(h: Harness) -> None:
+    h.ctl.begin_task("t1")
+    msg = {"op": "gate", "call_id": "c1", "tool": "BrowserClick", "args": {}}
+    assert h.ctl.handle(msg) == {"allow": False, "reason": "not_allowed"}
+    assert h.ctl.handle({"op": "config"})["cdp"] == {"enabled": False, "port": 9222}
+    cfg = Config()
+    cfg.cdp.enabled = True
+    cfg.cdp.port = 9333
+    h.ctl.set_config(cfg)
+    assert h.ctl.handle(msg) == {"allow": True, "reason": ""}
+    assert h.ctl.handle({"op": "config"})["cdp"] == {"enabled": True, "port": 9333}
+    h.pause.on_real_input()
+    th, box = run_async(h.ctl.handle, msg)
+    th.join(0.3)
+    assert th.is_alive()                      # blocked while paused, like any PAUSE tool
+    h.pause.resume_now()
+    th.join(3)
+    assert box["r"] == {"allow": True, "reason": ""}
+
+
 def test_kill_state_resets_on_begin(h: Harness) -> None:
     h.ctl.kill()
     assert h.pause.state == PauseState.IDLE

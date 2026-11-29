@@ -333,6 +333,65 @@ def test_history_repeat_respects_busy_and_captures_foreground(app, monkeypatch):
     assert submitted == ["повтори"] and captured == [1]
 
 
+def test_tray_pause_shows_title_without_countdown(app, monkeypatch):
+    from hotkey_agent.i18n import t
+
+    calls = []
+    monkeypatch.setattr(app.island, "set_paused", lambda *a, **k: calls.append((a, k)))
+    _start_hang(app, monkeypatch)
+    app.pause.on_real_input()                 # ordinary user-input pause: default view with countdown
+    assert pump(lambda: bool(calls))
+    assert calls[-1][1] == {}
+    calls.clear()
+    app._on_tray_pause(True)
+    app._pause_tick()
+    assert calls and all(k == {"title": t("island.tray_paused"), "countdown": False} for _a, k in calls)
+    app._on_tray_pause(False)
+    _kill_and_wait(app)
+
+
+def test_cdp_launch_from_settings_runs_on_worker(app, monkeypatch):
+    import copy
+
+    from hotkey_agent import cdp
+    from hotkey_agent.i18n import t
+
+    shown = []
+    monkeypatch.setattr(app.tray, "show_message", lambda title, msg: shown.append(msg))
+    launched = []
+
+    def fake_launch(browser, cfg):
+        launched.append((browser, cfg.cdp.port, threading.current_thread()))
+        return True, "запущено"
+
+    monkeypatch.setattr(cdp, "launch_with_debug_port", fake_launch)
+    app.show_settings()
+    win = app._windows["settings"]
+    app.launch_cdp_browser("chrome")          # CDP disabled in the saved config: nothing is started
+    assert launched == [] and shown == [t("settings.cdp.enable_first")]
+    shown.clear()
+
+    restarts = []
+    monkeypatch.setattr(app, "_restart_session", lambda: restarts.append(1))
+    new = copy.deepcopy(app.cfg)
+    new.cdp.enabled = True
+    new.cdp.port = 9333
+    app.apply_config(new)
+    assert restarts == [1]                    # --allowedTools / proxy tool set depend on cdp
+    win.cdp_enabled.setChecked(True)
+    win.launch_cdp_browser.emit("msedge")     # the settings button signal
+    assert pump(lambda: bool(shown))
+    assert shown == ["запущено"]
+    assert launched[0][:2] == ("msedge", 9333) and launched[0][2] is not threading.main_thread()
+
+    shown.clear()
+    monkeypatch.setattr(cdp, "launch_with_debug_port", lambda b, c: (_ for _ in ()).throw(RuntimeError("x")))
+    app.launch_cdp_browser("brave")
+    assert pump(lambda: bool(shown))
+    assert shown == [t("cdp.launch.failed", browser="Brave")]
+    win.hide()
+
+
 def test_settings_window_is_reused(app):
     app.show_settings()
     first = app._windows["settings"]

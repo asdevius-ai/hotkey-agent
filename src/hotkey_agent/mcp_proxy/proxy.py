@@ -12,6 +12,11 @@ Nothing but protocol messages is ever written to stdout (`sys.stdout` is pointed
      Run dialog (`shell_guard`) -> `confirm` (+ `gate`) first
   6. forward to upstream                       7. IPC `tool_done` (fire and forget, own thread)
 `AskUser` is answered locally via IPC `ask`.
+CDP tools (`tool_policy.CDP_TOOLS`, only when the app's config has `cdp.enabled`) are listed and run by the
+proxy itself through `cdp.py` (127.0.0.1 only), never forwarded upstream. They follow steps 1-3 like any
+other tool (BrowserClick / BrowserType are PAUSE_TOOLS; BrowserType with a line break, or into a password
+field detected over CDP, needs `confirm`). Page-controlled output (tab titles, page text) is fenced and
+marked as DATA, page text is truncated to `cdp.PAGE_TEXT_MAX`.
 
 Time budget: claude gives a call MCP_TOOL_TIMEOUT (900 s). Every IPC wait of one call is limited to what
 is left of `CALL_BUDGET - MIN_FORWARD_TIMEOUT`, and the call is forwarded only with at least
@@ -43,10 +48,11 @@ import threading
 import time
 import tomllib
 import uuid
+from types import SimpleNamespace
 from typing import Any, BinaryIO
 
-from hotkey_agent import __version__, paths, tool_policy
-from hotkey_agent.config import LoggingCfg
+from hotkey_agent import __version__, cdp, paths, tool_policy
+from hotkey_agent.config import CdpCfg, LoggingCfg
 from hotkey_agent.i18n import t
 from hotkey_agent.ipc import (
     ENV_ADDRESS,
@@ -84,6 +90,10 @@ LOCK_POLL_S = 0.1
 # must still hold when it runs).
 INPUT_TOOLS = frozenset({"Click", "Type", "Scroll", "Move", "Shortcut", "MultiSelect", "MultiEdit", "App"})
 SHELL_GUARDED_TOOLS = frozenset({"Type", "MultiEdit"})
+CDP_TOOL_NAMES = frozenset(tool_policy.CDP_TOOLS)
+CDP_SELECTOR_MAX = 1000      # characters of a CSS selector
+CDP_TEXT_MAX = 20000         # characters BrowserType may insert in one call
+CDP_TABS_MAX = 50            # tabs listed by BrowserTabs
 
 _VERSION_RE = re.compile(r"\d+(\.\d+){1,3}")
 _FORWARD_NOTIFICATIONS = frozenset({
@@ -157,6 +167,8 @@ _STEP_KEYS = {
     "Screenshot": "step.screenshot", "PowerShell": "step.powershell", "Clipboard": "step.clipboard",
     "Process": "step.process", "MultiSelect": "step.multiselect", "MultiEdit": "step.multiedit",
     "DisplayInventory": "step.display",
+    "BrowserTabs": "cdp.step.tabs", "BrowserText": "cdp.step.text", "BrowserClick": "cdp.step.click",
+    "BrowserType": "cdp.step.type",
 }
 
 
@@ -190,6 +202,23 @@ def confirm_summary(tool: str, args: dict) -> str:
     if len(detail) > SUMMARY_ARGS_MAX:
         detail = detail[:SUMMARY_ARGS_MAX] + "..."
     return head + "\n" + detail
+
+
+def password_confirm_summary(args: dict) -> str:
+    """Confirm text for typing into a web password field: never shows the text itself."""
+    text = args.get("text")
+    count = len(text) if isinstance(text, str) else 0
+    selector = str(args.get("css_selector") or "")[:200]
+    return f"BrowserType: {describe('BrowserType', args)}\n" + t("cdp.confirm.password", selector=selector,
+                                                                    count=count)
+
+
+def redact_password_args(args: dict) -> dict:
+    """Arguments for logs / tool_done after typing into a password field (the text is dropped)."""
+    out = dict(args)
+    if isinstance(out.get("text"), str):
+        out["text"] = f"<{len(out['text'])}>"
+    return out
 
 
 def shell_confirm_summary(tool: str, args: dict, target: str) -> str:
@@ -249,6 +278,29 @@ def sanitize_args(tool: str, args: dict, vision: bool) -> dict:
     return out
 
 
+def _one_line(value: Any, limit: int) -> str:
+    s = " ".join(str(value).split())
+    return s if len(s) <= limit else s[:limit] + "..."
+
+
+def cdp_args_valid(tool: str, args: dict) -> bool:
+    """Shape check of a CDP tool call (types and sizes; cdp.py validates the target id itself)."""
+    if tool == "BrowserTabs":
+        return True
+    tid = args.get("target_id")
+    if not isinstance(tid, str) or not 0 < len(tid) <= 128:
+        return False
+    if tool == "BrowserText":
+        return True
+    sel = args.get("css_selector")
+    if not isinstance(sel, str) or not sel.strip() or len(sel) > CDP_SELECTOR_MAX:
+        return False
+    if tool == "BrowserType":
+        text = args.get("text")
+        return isinstance(text, str) and len(text) <= CDP_TEXT_MAX
+    return tool == "BrowserClick"
+
+
 def is_clipboard_read(tool: str, args: dict) -> bool:
     return tool == "Clipboard" and str(args.get("mode") or "get").strip().lower() != "set"
 
@@ -267,7 +319,18 @@ def parse_remote_config(reply: dict) -> dict | None:
         return None
     if not (isinstance(ver, str) and _VERSION_RE.fullmatch(ver)):
         return None
-    return {"whitelist": wl, "vision": reply.get("vision") is True, "version": ver, "uvx": uvx}
+    return {"whitelist": wl, "vision": reply.get("vision") is True, "version": ver, "uvx": uvx,
+            "cdp_port": _parse_cdp(reply.get("cdp"))}
+
+
+def _parse_cdp(value: Any) -> int | None:
+    """CDP port when the app enabled CDP with a valid port, else None (CDP tools off: fail closed)."""
+    if not isinstance(value, dict) or value.get("enabled") is not True:
+        return None
+    port = value.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+        return None
+    return port
 
 
 def build_upstream_argv(uvx: list[str], version: str, tools: list[str]) -> list[str]:
@@ -312,8 +375,11 @@ class Proxy:
         self._shutting_down = False
         self._client_init: dict | None = None
         self._calls: dict[tuple[str, Any], _Call] = {}  # in-flight client tools/call by id_key
+        self._cdp_lock = threading.Lock()
         self.degraded = True
-        self.allowed: set[str] = set()
+        self.allowed: set[str] = set()       # everything the agent may call (upstream + CDP), not AskUser
+        self.upstream_tools: set[str] = set()
+        self.cdp_cfg: SimpleNamespace | None = None  # set only when CDP is enabled (cdp.* take cfg.cdp)
         self.vision = False
         self.upstream_argv: list[str] = []
 
@@ -380,7 +446,11 @@ class Proxy:
             log.error("no usable config over IPC; running without Windows-MCP")
             return
         tools = tool_policy.allowed_tools(parsed["whitelist"], parsed["vision"])
-        self.allowed = set(tools)
+        port = parsed["cdp_port"]
+        self.upstream_tools = set(tools)
+        self.allowed = set(tool_policy.agent_tools(parsed["whitelist"], parsed["vision"], port is not None))
+        if port is not None:
+            self.cdp_cfg = SimpleNamespace(cdp=CdpCfg(enabled=True, port=port))
         self.vision = parsed["vision"]
         self.degraded = False
         override = self.env.get(ENV_UPSTREAM_COMMAND)
@@ -393,7 +463,7 @@ class Proxy:
                 log.error("bad %s", ENV_UPSTREAM_COMMAND)
         if not self.upstream_argv and tools:
             self.upstream_argv = build_upstream_argv(parsed["uvx"], parsed["version"], tools)
-        log.info("configured: %d tools, vision=%s", len(tools), self.vision)
+        log.info("configured: %d tools, vision=%s, cdp=%s", len(tools), self.vision, port is not None)
 
     # ---- upstream lifecycle ------------------------------------------------------------------------
 
@@ -611,17 +681,19 @@ class Proxy:
     def _tools_list(self, params: dict) -> dict:
         tools: list[dict] = []
         next_cursor = None
-        if not self.degraded and self.allowed and self.upstream_argv:
+        if not self.degraded and self.upstream_tools and self.upstream_argv:
             try:
                 resp = self.ensure_upstream().request("tools/list", params, LIST_TIMEOUT)
                 result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
                 for tool in result.get("tools") or []:
-                    if isinstance(tool, dict) and tool.get("name") in self.allowed:
+                    if isinstance(tool, dict) and tool.get("name") in self.upstream_tools:
                         tools.append(tool)
                 next_cursor = result.get("nextCursor")
             except UpstreamError as e:
                 log.error("tools/list from upstream failed: %s", e)
         if not params.get("cursor"):
+            if not self.degraded and self.cdp_cfg is not None:
+                tools.extend(dict(spec) for spec in cdp.CDP_TOOLS if spec["name"] in self.allowed)
             tools.append(ask_user_spec())
         out: dict = {"tools": tools}
         if isinstance(next_cursor, str) and next_cursor:
@@ -656,7 +728,11 @@ class Proxy:
         return ""
 
     def _acquire_desktop(self, deadline: float, call: _Call) -> str:
-        while not self._desktop_lock.acquire(timeout=LOCK_POLL_S):
+        return self._acquire_lock(self._desktop_lock, deadline, call)
+
+    @staticmethod
+    def _acquire_lock(lock: threading.Lock, deadline: float, call: _Call) -> str:
+        while not lock.acquire(timeout=LOCK_POLL_S):
             if call.cancelled.is_set():
                 return "client_cancelled"
             if time.monotonic() >= deadline:
@@ -717,6 +793,8 @@ class Proxy:
             reason = self._gate(call_id, name, args, ipc_deadline, call)
             if reason:
                 return self._deny(name, reason, "gate")
+        if name in CDP_TOOL_NAMES:
+            return self._cdp_tools_call(call_id, name, args, started, ipc_deadline, call, gated)
         confirmed = False
         if tool_policy.is_destructive_call(name, args):
             reason = self._confirm(call_id, name, args, confirm_summary(name, args), ipc_deadline, call, gated)
@@ -763,13 +841,82 @@ class Proxy:
         finally:
             if locked:
                 self._desktop_lock.release()
+        self._report_done(call_id, name, fwd_args, ok, started)
+        return result
+
+    def _report_done(self, call_id: str, name: str, args: dict, ok: bool, started: float) -> None:
         duration_ms = int((time.monotonic() - started) * 1000)
         log.info("tools/call %s ok=%s ms=%d", name, ok, duration_ms)
-        done = {"call_id": call_id, "tool": name, "args": fwd_args, "ok": ok, "duration_ms": duration_ms,
-                "summary": describe(name, fwd_args)}
+        done = {"call_id": call_id, "tool": name, "args": args, "ok": ok, "duration_ms": duration_ms,
+                "summary": describe(name, args)}
         threading.Thread(target=self._ipc, args=("tool_done",), kwargs=done, name="tool-done",
                          daemon=True).start()
+
+    # ---- CDP tools (served locally, never forwarded) --------------------------------------------------
+
+    def _cdp_tools_call(self, call_id: str, name: str, args: dict, started: float, deadline: float,
+                        call: _Call, gated: bool) -> dict:
+        """Steps 3-7 for a CDP tool (the allowed check and the gate already passed)."""
+        cfg = self.cdp_cfg
+        if cfg is None:  # cannot happen: CDP tools are only allowed with a CDP config
+            return text_result(deny_text(name, "not_allowed"), True)
+        if not cdp_args_valid(name, args):
+            return text_result(tr("proxy.invalid_args", tool=name), True)
+        password = False
+        if name == "BrowserType":
+            # Best effort (None = unknown); type_into_selector re-checks atomically with the focus.
+            password = cdp.is_password_field(cfg, args["target_id"], args["css_selector"]) is True
+        if password or tool_policy.is_destructive_call(name, args):
+            summary = password_confirm_summary(args) if password else confirm_summary(name, args)
+            reason = self._confirm(call_id, name, args, summary, deadline, call, gated)
+            if reason:
+                return self._deny(name, reason, "confirm")
+        locked = False
+        try:
+            if gated:  # page-changing calls run one at a time (focus + insert must not interleave)
+                reason = self._acquire_lock(self._cdp_lock, deadline, call)
+                if reason:
+                    return self._deny(name, reason, "lock")
+                locked = True
+            if call.cancelled.is_set():
+                return self._deny(name, "client_cancelled", "before cdp")
+            result, ok = self._cdp_execute(cfg, name, args, password)
+        finally:
+            if locked:
+                self._cdp_lock.release()
+        self._report_done(call_id, name, redact_password_args(args) if password else args, ok, started)
         return result
+
+    @staticmethod
+    def _cdp_execute(cfg: SimpleNamespace, name: str, args: dict, allow_password: bool) -> tuple[dict, bool]:
+        if name == "BrowserTabs":
+            tabs = cdp.list_targets(cfg)
+            if not tabs:
+                return text_result(t("cdp.result.no_tabs", port=cfg.cdp.port), True), False
+            lines = [f"{tab['id']} | {_one_line(tab['title'], 200)} | {_one_line(tab['url'], 500)}"
+                     for tab in tabs[:CDP_TABS_MAX]]
+            body = cdp.format_as_data(t("cdp.data.tabs"), "\n".join(lines), len(tabs) > CDP_TABS_MAX)
+            return text_result(body), True
+        if name == "BrowserText":
+            limit = args.get("max_chars")
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                limit = cdp.PAGE_TEXT_DEFAULT
+            limit = max(1, min(cdp.PAGE_TEXT_MAX, limit))
+            text = cdp.get_page_text(cfg, args["target_id"], limit + 1)
+            if not text:
+                return text_result(t("cdp.result.text_failed"), True), False
+            body = cdp.format_as_data(t("cdp.data.page_text"), text[:limit], len(text) > limit)
+            return text_result(body), True
+        selector = str(args["css_selector"])
+        shown = _one_line(selector, 200)
+        if name == "BrowserClick":
+            ok = cdp.click_selector(cfg, args["target_id"], selector)
+            key = "cdp.result.click_ok" if ok else "cdp.result.click_failed"
+        else:
+            ok = cdp.type_into_selector(cfg, args["target_id"], selector, str(args["text"]),
+                                        allow_password=allow_password)
+            key = "cdp.result.type_ok" if ok else "cdp.result.type_failed"
+        return text_result(t(key, selector=shown), not ok), ok
 
     def _forward_call(self, name: str, params: dict, timeout: float, call: _Call) -> tuple[dict, bool]:
         try:

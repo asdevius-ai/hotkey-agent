@@ -287,6 +287,30 @@ def test_paused_countdown_and_buttons(isl):
     assert len(res) == 1 and isl.state is IslandState.RUNNING
 
 
+def test_paused_with_title_and_without_countdown(isl):
+    from hotkey_agent.i18n import t
+
+    isl.set_running("крок", "haiku", time.monotonic())
+    isl.set_paused(4, title=t("island.tray_paused"), countdown=False)
+    assert isl.state is IslandState.PAUSED
+    items = isl._shown_view.texts
+    assert len(items) == 1 and items[0].key != "countdown"
+    elided = QFontMetrics(isl._f_title).elidedText("Агента призупинено", Qt.TextElideMode.ElideRight,
+                                                   items[0].rect.width())
+    assert items[0].text == elided
+    # vertically centred (no second line under the title)
+    assert abs(items[0].rect.center().y() - isl._layout.size.height() // 2) <= 1
+    assert not isl._tick.isActive()
+    assert isl._btn_resume.isVisible() and isl._btn_cancel.isVisible()
+    # back to the normal user-input pause: default title and the countdown again
+    isl.set_paused(3)
+    items = isl._shown_view.texts
+    assert [x.key for x in items] == ["", "countdown"]
+    assert items[0].text == QFontMetrics(isl._f_title).elidedText(
+        t("island.user_interrupted"), Qt.TextElideMode.ElideRight, items[0].rect.width())
+    assert isl._tick.isActive()
+
+
 def test_pause_countdown_ticks(isl, qapp):
     isl.set_paused(1.2)
     assert isl._dynamic_text("countdown") == "Продовжу через 2 с"

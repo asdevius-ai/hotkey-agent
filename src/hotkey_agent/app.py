@@ -27,7 +27,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from hotkey_agent import actions, config, context, fast_path, macros, paths
+from hotkey_agent import actions, cdp, config, context, fast_path, macros, paths
 from hotkey_agent.claude_session import Busy, SessionManager, route_model
 from hotkey_agent.config import Config
 from hotkey_agent.control import AgentControl
@@ -506,7 +506,7 @@ class App(QObject):
         if self.running is None:
             return
         if state == PauseState.PAUSED:
-            self.island.set_paused(self.pause.seconds_left())
+            self._show_paused()
             self._pause_timer.start()
         elif state == PauseState.RUNNING:
             self._pause_timer.stop()
@@ -517,6 +517,12 @@ class App(QObject):
             self.pause.on_real_input()   # tray pause holds the task until "Відновити"
         self.pause.tick()
         if self.pause.state == PauseState.PAUSED:
+            self._show_paused()
+
+    def _show_paused(self) -> None:
+        if self.agent_paused:   # tray pause: no countdown, it only ends with an explicit resume
+            self.island.set_paused(self.pause.seconds_left(), title=t("island.tray_paused"), countdown=False)
+        else:
             self.island.set_paused(self.pause.seconds_left())
 
     def _on_island_resume(self) -> None:
@@ -633,6 +639,7 @@ class App(QObject):
         win.clear_history.connect(lambda: self.history.clear() if self.history else None)
         win.open_logs.connect(lambda: self._open_path(paths.logs_dir()))
         win.check_updates_now.connect(lambda: self.check_updates(manual=True))
+        win.launch_cdp_browser.connect(self.launch_cdp_browser)
         win.set_fast_rule_errors(self.fast.errors)
         self._windows["settings"] = win
         win.show()
@@ -666,8 +673,8 @@ class App(QObject):
             self.history.close()
             self.history = None
         self.usage = UsageMeter(paths.usage_path(), new.usage)
-        if (old.tools, old.general.claude_command, old.general.uvx_command, old.session) != (
-                new.tools, new.general.claude_command, new.general.uvx_command, new.session):
+        if (old.tools, old.cdp, old.general.claude_command, old.general.uvx_command, old.session) != (
+                new.tools, new.cdp, new.general.claude_command, new.general.uvx_command, new.session):
             if self.running is not None or self.submitting or self.replaying:
                 self.pending_session_restart = True   # applied when the task ends (_finish_local_state)
             else:
@@ -684,6 +691,24 @@ class App(QObject):
 
             run_in_thread("autostart", work)
         self._refresh_tray()
+
+    def launch_cdp_browser(self, browser: str) -> None:
+        """Settings button (explicit user action only): start a browser with the CDP debug port, using the
+        SAVED config; the blocking launch runs on a worker, the result goes to the tray."""
+        if not self.cfg.cdp.enabled:
+            self.tray.show_message(t("common.app_name"), t("settings.cdp.enable_first"))
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            try:
+                _ok, msg = cdp.launch_with_debug_port(browser, cfg)
+            except Exception:  # noqa: BLE001
+                log.exception("cdp launch failed")
+                msg = t("cdp.launch.failed", browser=cdp.browser_label(browser))
+            self.bridge.run(lambda: self.tray.show_message(t("common.app_name"), msg))
+
+        run_in_thread("cdp-launch", work)
 
     # ------------------------------------------------------------- onboarding
     def show_onboarding(self) -> None:

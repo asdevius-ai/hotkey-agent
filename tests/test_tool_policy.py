@@ -96,3 +96,30 @@ def test_allowed_tools_vision() -> None:
     assert "Screenshot" in tp.allowed_tools(list(tp.DEFAULT_WHITELIST), vision=True)
     assert "Bogus" not in tp.allowed_tools(["Bogus", "Click"], vision=False)
     assert tp.claude_tool_name("Click") == "mcp__hk__Click"
+
+
+def test_cdp_tools_policy() -> None:
+    from hotkey_agent import cdp
+
+    assert [x["name"] for x in cdp.CDP_TOOLS] == list(tp.CDP_TOOLS)
+    assert {"BrowserClick", "BrowserType"} <= tp.PAUSE_TOOLS
+    assert not {"BrowserTabs", "BrowserText"} & tp.PAUSE_TOOLS
+    base = tp.agent_tools(list(tp.DEFAULT_WHITELIST), vision=False, cdp=False)
+    assert base == tp.allowed_tools(list(tp.DEFAULT_WHITELIST), vision=False)
+    assert not set(tp.CDP_TOOLS) & set(base)
+    on = tp.agent_tools(list(tp.DEFAULT_WHITELIST), vision=False, cdp=True)
+    assert on == [*base, *tp.CDP_TOOLS]
+    # never part of the upstream --tools list
+    assert not set(tp.CDP_TOOLS) & set(tp.allowed_tools([*tp.DEFAULT_WHITELIST, *tp.CDP_TOOLS], vision=True))
+
+
+@pytest.mark.parametrize("args,expected", [
+    ({"target_id": "A", "css_selector": "#q", "text": "привіт"}, False),
+    ({"target_id": "A", "css_selector": "#q", "text": "рядок\nдругий"}, True),
+    ({"target_id": "A", "css_selector": "#q", "text": "a\rb"}, True),
+    ({"target_id": "A", "css_selector": "#q", "text": "a b"}, True),
+    ({"target_id": "A", "css_selector": "#q"}, True),
+])
+def test_browser_type_line_breaks_need_confirm(args: dict, expected: bool) -> None:
+    assert tp.is_destructive_call("BrowserType", args) is expected
+    assert tp.is_destructive_call("BrowserClick", {"target_id": "A", "css_selector": "#q"}) is False

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QMessageBox,
@@ -34,7 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from hotkey_agent import macros
+from hotkey_agent import cdp, macros
 from hotkey_agent.config import Config
 from hotkey_agent.i18n import t
 from hotkey_agent.macros import MacroStore
@@ -140,6 +141,7 @@ class SettingsWindow(QDialog):
     clear_history = Signal()
     open_logs = Signal()
     check_updates_now = Signal()
+    launch_cdp_browser = Signal(str)  # browser id from cdp.BROWSERS (explicit user action)
 
     def __init__(self, cfg: Config, macro_store: MacroStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -184,7 +186,7 @@ class SettingsWindow(QDialog):
 
     # ------------------------------------------------------------------ pages
     @staticmethod
-    def _wrap(*widgets: QWidget | QFormLayout) -> QWidget:
+    def _wrap(*widgets: QWidget | QLayout) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         for w in widgets:
@@ -312,11 +314,28 @@ class SettingsWindow(QDialog):
     def _page_cdp(self) -> QWidget:
         self.cdp_enabled = QCheckBox(t("settings.cdp.enabled"))
         self.cdp_port = _spin(1024, 65535)
+        # One explicit-action button per browser; the app launches it (with the SAVED config).
+        self.cdp_launch_buttons: dict[str, QPushButton] = {}
+        row = QHBoxLayout()
+        for browser in cdp.BROWSERS:
+            btn = QPushButton(cdp.browser_label(browser))
+            btn.clicked.connect(lambda _=False, b=browser: self.launch_cdp_browser.emit(b))
+            self.cdp_launch_buttons[browser] = btn
+            row.addWidget(btn)
+        row.addStretch(1)
+        self.cdp_enabled.toggled.connect(self._sync_cdp_buttons)
         return self._wrap(
             self.cdp_enabled,
             self._form((t("settings.cdp.port"), self.cdp_port)),
             _warning_box(t("settings.cdp.warning") + "\n\n" + t("settings.cdp.details")),
+            QLabel(t("settings.cdp.launch_title")),
+            row,
+            _note(t("settings.cdp.launch_hint")),
         )
+
+    def _sync_cdp_buttons(self, enabled: bool) -> None:
+        for btn in self.cdp_launch_buttons.values():
+            btn.setEnabled(bool(enabled))
 
     def _page_tools(self) -> QWidget:
         self.vision_check = QCheckBox(t("settings.tools.vision_fallback"))
@@ -385,6 +404,7 @@ class SettingsWindow(QDialog):
         self.ctx_max_chars.setValue(cfg.context.max_chars)
         self.cdp_enabled.setChecked(cfg.cdp.enabled)
         self.cdp_port.setValue(cfg.cdp.port)
+        self._sync_cdp_buttons(cfg.cdp.enabled)
         self.vision_check.setChecked(cfg.tools.vision_fallback)
         self.budget_5h.setValue(cfg.usage.budget_usd_5h)
         self.budget_week.setValue(cfg.usage.budget_usd_week)

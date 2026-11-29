@@ -365,6 +365,8 @@ class Island(QWidget):
         self._summary = ""
         self._expanded = False
         self._pause_deadline = 0.0
+        self._pause_title: str | None = None   # None: t("island.user_interrupted")
+        self._pause_countdown = True
         self._done_text = ""
         self._record_id: int | None = None
         self._offer_macro = False
@@ -492,8 +494,12 @@ class Island(QWidget):
         self._expanded = False
         self._go(IslandState.CONFIRM)
 
-    def set_paused(self, seconds_left: float) -> None:
+    def set_paused(self, seconds_left: float, title: str | None = None, countdown: bool = True) -> None:
+        """Pause view. ``title`` replaces "Ви втрутилися — пауза"; ``countdown=False`` hides the
+        "Продовжу через N с" line (a tray pause does not auto-resume)."""
         self._pause_deadline = time.monotonic() + max(0.0, float(seconds_left))
+        self._pause_title = title
+        self._pause_countdown = bool(countdown)
         self._go(IslandState.PAUSED)
 
     def set_done(self, short: str, record_id: int | None, offer_macro: bool) -> None:
@@ -692,14 +698,15 @@ class Island(QWidget):
             (self._btn_resume, QRect(right - can_w - BTN_GAP - res_w, by, res_w, BTN_H)),
         ]
         text_w = max(0, right - can_w - BTN_GAP - res_w - GAP - x0)
-        small_h = self._fm_small.lineSpacing()
+        small_h = self._fm_small.lineSpacing() if self._pause_countdown else 0
         top = (h - self._lh - small_h) // 2
         view = _View(state, "pause", self._icon_rect(h))
-        title = QFontMetrics(self._f_title).elidedText(t("island.user_interrupted"),
+        title = QFontMetrics(self._f_title).elidedText(self._pause_title or t("island.user_interrupted"),
                                                        Qt.TextElideMode.ElideRight, text_w)
         view.texts.append(_Text(QRect(x0, top, text_w, self._lh), title, self._f_title, TEXT))
-        view.texts.append(_Text(QRect(x0, top + self._lh, text_w, small_h), "", self._f_small, TEXT_DIM,
-                                key="countdown"))
+        if self._pause_countdown:
+            view.texts.append(_Text(QRect(x0, top + self._lh, text_w, small_h), "", self._f_small, TEXT_DIM,
+                                    key="countdown"))
         return _Layout(QSize(w, h), h / 2, view, controls)
 
     def _build_done(self, state: IslandState) -> _Layout:
@@ -888,7 +895,7 @@ class Island(QWidget):
         if self._state is IslandState.RUNNING and self._started is not None:
             elapsed_ms = int(max(0.0, now - self._started) * 1000)
             ms = 1000 - elapsed_ms % 1000
-        elif self._state is IslandState.PAUSED:
+        elif self._state is IslandState.PAUSED and self._pause_countdown:
             left = self._pause_deadline - now
             if left <= 0:
                 self._tick.stop()

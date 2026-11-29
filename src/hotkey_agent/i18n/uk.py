@@ -44,6 +44,7 @@ STRINGS: dict[str, str] = {
     "island.answer_placeholder": "Ваша відповідь",
     "island.countdown": "Продовжу через {seconds} с",
     "island.user_interrupted": "Ви втрутилися — пауза",
+    "island.tray_paused": "Агента призупинено",
     "island.thinking": "Думаю…",
     "island.open_history": "Відкрити в історії",
 
@@ -179,7 +180,17 @@ STRINGS: dict[str, str] = {
     "settings.section.updates": "Оновлення",
     "settings.general.model_hint": "Префікс «!» запускає команду на Sonnet, «!!» на Opus.",
     "settings.general.admin_mode_details": "Агент діятиме з правами адміністратора, зокрема в PowerShell. Запит UAC з'явиться один раз під час увімкнення. Вмикайте лише для інсталяції в Program Files.",
-    "settings.cdp.details": "Порт відкривається лише на 127.0.0.1. Браузер із портом налагодження запускається тільки вашою явною дією. Увага: у цій версії модуль CDP ще не підключено до агента, перемикач поки нічого не змінює.",
+    "settings.cdp.details": (
+        "Коли перемикач увімкнено, агент отримує інструменти BrowserTabs, BrowserText, BrowserClick і "
+        "BrowserType для вікон Chromium/Electron, запущених з портом налагодження. Порт відкривається лише на "
+        "127.0.0.1, а браузер із ним запускається тільки вашою явною дією (кнопки нижче), з окремим профілем."
+    ),
+    "settings.cdp.launch_title": "Запустити браузер з портом налагодження",
+    "settings.cdp.launch_hint": (
+        "Браузер відкриється з окремим профілем Hotkey Agent (без ваших звичайних вкладок і входів) "
+        "на збереженому порту CDP."
+    ),
+    "settings.cdp.enable_first": "Спершу увімкніть «Керувати браузером через CDP» і збережіть налаштування.",
     "settings.hotkeys.duplicate": "Сполучення для поля вводу й аварійної зупинки мають відрізнятися",
     "settings.rules.open": "Відкрити fast_path.toml",
     "settings.rules.reload": "Перезавантажити правила",
@@ -369,6 +380,29 @@ STRINGS: dict[str, str] = {
     "cdp.launch.failed": "Не вдалося запустити {browser}",
     "cdp.launch.unknown_browser": "Невідомий браузер",
     "cdp.launch.bad_port": "Неправильний порт CDP",
+    "cdp.browser.chrome": "Google Chrome",
+    "cdp.browser.msedge": "Microsoft Edge",
+    "cdp.browser.brave": "Brave",
+    "cdp.step.tabs": "Дивлюся вкладки браузера",
+    "cdp.step.text": "Читаю текст вебсторінки",
+    "cdp.step.click": "Клацаю на вебсторінці",
+    "cdp.step.type": "Друкую на вебсторінці",
+    # sent to the model as tool results
+    "cdp.data.tabs": "Вкладки браузера (id | заголовок | адреса)",
+    "cdp.data.page_text": "Текст вкладки",
+    "cdp.result.no_tabs": (
+        "Браузер із портом налагодження {port} на 127.0.0.1 не знайдено або в ньому немає вкладок. "
+        "Користувач може запустити його в налаштуваннях (розділ «Браузер (CDP)»). Скористайся іншими інструментами."
+    ),
+    "cdp.result.text_failed": "Текст вкладки порожній або його не вдалося отримати (перевір id через BrowserTabs).",
+    "cdp.result.click_ok": "Клікнуто елемент {selector}",
+    "cdp.result.click_failed": "Елемент {selector} не знайдено або клік не вдався.",
+    "cdp.result.type_ok": "Текст введено в {selector}",
+    "cdp.result.type_failed": (
+        "Текст не введено: елемент {selector} не знайдено, він не отримав фокус або це поле пароля без "
+        "підтвердження користувача."
+    ),
+    "cdp.confirm.password": "Введення в поле пароля на вебсторінці ({selector}), символів: {count}",
     "update.download_question": "Доступна нова версія {version}. Завантажити інсталятор? Його буде перевірено за SHA256 і відкрито теку, запуск лише вручну.",
     "tray.menu.paused_hint": "Агента призупинено. Натисніть «Відновити» в меню трею.",
     "macro.steps_already_done": "Ці кроки вже виконано, не повторюй їх: {steps}",

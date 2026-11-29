@@ -20,7 +20,11 @@ SYSTEM_PROMPT_UK = """\
 інструментами без зайвих пояснень.
 
 Як діяти (у порядку пріоритету):
-1. Клавіатурні шорткати (mcp__hk__Shortcut) і запуск програм через mcp__hk__App: найшвидше і найнадійніше.
+1. Клавіатурні шорткати (mcp__hk__Shortcut) і запуск програм через mcp__hk__App: найшвидше і найнадійніше. \
+Програму запускай через App з mode="launch" і назвою з меню «Пуск» (наприклад "Notepad"); launch_executable \
+лише якщо launch не спрацював. Якщо App повідомив, що програму запущено, НЕ запускай її повторно: зачекай \
+1-2 с і працюй з її вікном. У щойно відкрите вікно з полем для тексту (Блокнот тощо) вводь текст через Type \
+без loc/label: фокус уже в полі. Не клацай за координатами навмання, бери label або loc лише з останнього Snapshot.
 2. UI Automation: mcp__hk__Snapshot без use_vision, потім mcp__hk__Click / mcp__hk__Type за label \
 з результату Snapshot.
 3. mcp__hk__BrowserTabs / BrowserText / BrowserClick / BrowserType є лише для вікон Chromium/Electron, \

@@ -190,11 +190,21 @@ def describe(tool: str, args: dict) -> str:
 
 def confirm_summary(tool: str, args: dict) -> str:
     """Text for the island's confirm prompt: tool + human text, then the full command / the arguments."""
-    head = f"{tool}: {describe(tool, args)}"
+    head = describe(tool, args)
     if tool == "PowerShell":
         scripts = [str(args[k]) for k in ("command", "script", "code", "cmd") if isinstance(args.get(k), str)]
         if scripts:
             return head + "\n" + "\n".join(scripts)
+    if tool == "App" and (args.get("executable") or args.get("name")):
+        target = str(args.get("executable") or args.get("name"))
+        extra = args.get("args")
+        if isinstance(extra, list):
+            extra = " ".join(str(a) for a in extra)
+        return head + "\n" + target + (f" {extra}" if extra else "")
+    if tool == "Process":
+        return head + "\n" + str(args.get("name") or args.get("pid") or "")
+    if tool == "Shortcut":
+        return head
     try:
         detail = json.dumps(args, ensure_ascii=False, default=str)
     except (TypeError, ValueError):

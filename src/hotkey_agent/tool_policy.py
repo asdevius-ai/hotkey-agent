@@ -78,6 +78,19 @@ def is_shell_program(name: str) -> bool:
     return base in SHELL_PROGRAMS or "powershell" in base or "terminal" in base or "командний" in base
 
 
+def _is_system_exe(path: str) -> bool:
+    """An .exe directly in %SystemRoot% or %SystemRoot%\\System32 (not user-writable)."""
+    import os
+    from pathlib import PureWindowsPath
+
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    p = PureWindowsPath(path)
+    if p.suffix.lower() != ".exe" or not p.is_absolute():
+        return False
+    parent = str(p.parent).rstrip("\\").lower()
+    return parent in (root.rstrip("\\").lower(), (root.rstrip("\\") + r"\System32").lower())
+
+
 def _launch_is_safe(target: str) -> bool:
     if _URL.match(target):
         return True
@@ -125,6 +138,11 @@ def is_destructive_call(tool: str, args: dict) -> bool:
         # Launching a shell by name (PowerShell, cmd, Terminal, regedit, ...) followed by Type == arbitrary
         # command execution, so it needs confirmation too.
         mode = str(args.get("mode") or "launch").lower()
+        if mode == "launch_executable" and not args.get("args") and not args.get("cwd"):
+            exe = str(args.get("executable") or "")
+            # A plain program without arguments (bare name or a file under %SystemRoot%) is as harmless as
+            # launching it by its Start-menu name; shells / script hosts still need confirmation.
+            return not (_launch_is_safe(exe) or _is_system_exe(exe)) or is_shell_program(exe)
         if mode not in ("launch", "resize", "switch") or args.get("executable") or args.get("args"):
             return True
         return mode == "launch" and is_shell_program(str(args.get("name") or ""))

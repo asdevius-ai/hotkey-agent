@@ -228,8 +228,11 @@ def test_parse_remote_config_validates() -> None:
 def test_confirm_summary_has_full_command() -> None:
     cmd = "Remove-Item C:\\temp\\x.txt -Recurse; " + "x" * 500
     s = px.confirm_summary("PowerShell", {"command": cmd})
-    assert s.startswith("PowerShell: ") and cmd in s
-    assert px.confirm_summary("Process", {"mode": "kill", "name": "notepad"}).startswith("Process: ")
+    assert cmd in s and "{" not in s.splitlines()[0]
+    proc = px.confirm_summary("Process", {"mode": "kill", "name": "notepad"})
+    assert "notepad" in proc and "{" not in proc
+    app = px.confirm_summary("App", {"mode": "launch_executable", "executable": "cmd.exe", "args": ["/c", "x"]})
+    assert "cmd.exe /c x" in app and "{" not in app
 
 
 # ---- proxy subprocess -------------------------------------------------------------------------------

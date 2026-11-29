@@ -3,16 +3,28 @@
 Standalone, stdlib only: ``python tests/fake_claude/fake_claude.py <claude-like argv>``.
 
 Scenario per user message: env ``FAKE_CLAUDE_SCENARIO`` or a ``[scenario:<name>]`` prefix in the text.
-  answer (default) | tools | question | error | error_exec | crash | slow | rate_limit | hang
+  answer (default) | tools | question | error | error_exec | crash | slow | rate_limit | hang | denied
 Env:
   FAKE_CLAUDE_ARGV_FILE      write {"argv", "options", "env": {MCP_TIMEOUT, MCP_TOOL_TIMEOUT}, "cwd"} here
   FAKE_CLAUDE_SLOW_S         duration of the ``slow`` scenario (default 5)
   FAKE_CLAUDE_RATE_LIMIT_STATUS  status in the ``rate_limit`` scenario (allowed_warning; "rejected" ends
                              the turn with a rate-limit error like the real CLI)
-  FAKE_CLAUDE_INIT_PER_TURN  "1": also emit system/init before every turn
+  FAKE_CLAUDE_INIT           when system/init is emitted: ``startup`` (default, before any input),
+                             ``first_turn`` (only once the first stdin message arrives; the real CLI may
+                             wait for input) or ``per_turn`` (at startup and again before every turn).
+                             Legacy ``FAKE_CLAUDE_INIT_PER_TURN=1`` means ``per_turn``.
   FAKE_CLAUDE_TOOL_CALLS     JSON list of {"name": <tool without mcp__hk__>, "arguments": {...}} for ``tools``
-  FAKE_CLAUDE_USE_MCP        "1": spawn server ``hk`` from --mcp-config and make real tools/call requests
-                             in the ``tools`` / ``question`` scenarios
+  FAKE_CLAUDE_USE_MCP        "1": spawn server ``hk`` from --mcp-config and make real tools/call requests;
+                             a server that dies mid-call yields an is_error tool_result, not an exit
+
+Permissions, like the real CLI with ``-p`` and no permission prompt tool: every tool call must match
+``--allowedTools`` (exact name, ``mcp__hk`` or ``mcp__hk__*``) unless ``--permission-mode
+bypassPermissions``; otherwise it is denied: ``system``/``permission_denied`` event, an is_error
+tool_result carrying the same message, and an entry in the turn's ``result.permission_denials``.
+``denied`` calls ``mcp__hk__Shell``, which the product never allows.
+
+Tool results: a single text block is collapsed to a plain string (verified CLI behaviour); several blocks
+stay a list (MCP images become Anthropic ``{type:image, source:{type:base64, ...}}`` blocks).
 Output events follow the shapes documented in hotkey_agent/stream_protocol.py. Like the real CLI in a
 streaming-input session, result.usage is per turn while total_cost_usd / modelUsage are cumulative.
 """
@@ -34,6 +46,12 @@ DEFAULT_TOOL_CALLS = [
     {"name": "Snapshot", "arguments": {"use_vision": False}},
 ]
 ASK_ARGS = {"question": "Який файл відкрити?", "options": ["звіт.docx", "нотатки.txt"], "allow_text": True}
+DENIED_CALL = {"name": "Shell", "arguments": {"command": "Remove-Item C:\\temp\\x.txt"}}
+INIT_MODES = ("startup", "first_turn", "per_turn")
+# Real CLI text for a dontAsk denial (2.1.330 binary); the generic variant omits the "because ..." part.
+DENY_SUFFIX = ("If you believe this capability is essential to complete the user's request, STOP and explain "
+               "to the user what you were trying to do and why you need this permission. Let the user decide "
+               "how to proceed.")
 FLAG_VALUE = {
     "--model", "--input-format", "--output-format", "--permission-mode", "--append-system-prompt",
     "--append-system-prompt-file", "--system-prompt", "--system-prompt-file", "--setting-sources",
@@ -118,7 +136,7 @@ class McpClient:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                raise RuntimeError("MCP server closed its stdout")
+                raise EOFError("MCP server closed its stdout")
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -148,23 +166,35 @@ class McpClient:
         return [t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)]
 
     def call(self, name: str, arguments: dict) -> tuple[Any, bool]:
+        """tools/call -> (content as the CLI would put it into tool_result, is_error).
+
+        A crashed / exited server (EOF, broken pipe, any OSError) becomes an is_error result, as the real
+        CLI reports "Connection closed" to the model instead of dying.
+        """
         try:
             res = self.request("tools/call", {"name": name, "arguments": arguments})
+        except (OSError, EOFError, ValueError) as e:  # BrokenPipeError, EINVAL on Windows, closed file
+            return f"Error: MCP error -32000: Connection closed ({type(e).__name__})", True
         except RuntimeError as e:
             return f"Error: {e}", True
-        content = res.get("content", [])
-        single = isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
-        if single and content[0].get("type") == "text":
-            content = content[0].get("text", "")  # the real CLI collapses a single text block to a string
-        return content, res.get("isError") is True
+        blocks = [_to_anthropic_block(b) for b in res.get("content", []) if isinstance(b, dict)]
+        return blocks, res.get("isError") is True
 
     def close(self) -> None:
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
             self.proc.wait(timeout=3)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             self.proc.kill()
+            self.proc.wait(timeout=3)
+
+
+def _to_anthropic_block(block: dict) -> dict:
+    if block.get("type") == "image":
+        return {"type": "image", "source": {"type": "base64", "media_type": block.get("mimeType", "image/png"),
+                                            "data": block.get("data", "")}}
+    return block
 
 
 def load_mcp_server(opts: dict[str, Any]) -> dict | None:
@@ -199,6 +229,9 @@ class FakeSession:
         else:
             self.tools = allowed_tool_names(opts) or [f"mcp__{SERVER}__{t}" for t in DEFAULT_TOOLS]
             self.mcp_status = "failed" if os.environ.get("FAKE_CLAUDE_USE_MCP") == "1" else "connected"
+        self.allowed = allowed_tool_names(opts)
+        self.permission_mode = str(opts.get("--permission-mode") or "default")
+        self.denials: list[dict] = []  # permission_denials of the current turn
         self.cost = 0.0
         self.model_usage = {"inputTokens": 0, "outputTokens": 0, "cacheReadInputTokens": 0,
                             "cacheCreationInputTokens": 0, "webSearchRequests": 0, "costUSD": 0.0,
@@ -211,7 +244,7 @@ class FakeSession:
     def init(self) -> None:
         emit({"type": "system", "subtype": "init", "cwd": os.getcwd(), **self._base(), "tools": self.tools,
               "mcp_servers": [{"name": SERVER, "status": self.mcp_status}], "model": self.model,
-              "permissionMode": str(self.opts.get("--permission-mode") or "default"), "slash_commands": [],
+              "permissionMode": self.permission_mode, "slash_commands": [],
               "apiKeySource": "none", "claude_code_version": "0.0.0-fake", "output_style": "default",
               "agents": [], "skills": [], "plugins": []})
 
@@ -231,26 +264,51 @@ class FakeSession:
         self.assistant({"type": "tool_use", "id": tid, "name": f"mcp__{SERVER}__{name}", "input": args})
         return tid
 
-    def tool_result(self, tid: str, content: Any, is_error: bool = False) -> None:
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
+    def tool_result(self, tid: str, content: str | list, is_error: bool = False) -> None:
+        """Emit the tool_result echo. One shape, as the real CLI: a single text block -> plain string."""
+        if isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
+            content = str(content[0].get("text", ""))
         block: dict = {"tool_use_id": tid, "type": "tool_result", "content": content}
         if is_error:
             block["is_error"] = True
         emit({"type": "user", "message": {"role": "user", "content": [block]}, "parent_tool_use_id": None,
               **self._base(), "tool_use_result": content})
 
+    def is_allowed(self, full_name: str) -> bool:
+        if self.permission_mode == "bypassPermissions":
+            return True
+        server_rules = {f"mcp__{SERVER}", f"mcp__{SERVER}__*"}
+        return any(rule == full_name or rule in server_rules for rule in self.allowed)
+
+    def deny(self, tid: str, full_name: str, args: dict) -> str:
+        if self.permission_mode == "dontAsk":
+            message = (f"Permission to use {full_name} has been denied because Claude Code is running in "
+                       f"don't ask mode. {DENY_SUFFIX}")
+        else:
+            message = f"Permission to use {full_name} has been denied. {DENY_SUFFIX}"
+        event: dict = {"type": "system", "subtype": "permission_denied", "tool_name": full_name,
+                       "tool_use_id": tid}
+        if self.permission_mode == "dontAsk":
+            event["decision_reason_type"] = "mode"
+        emit({**event, "message": message, **self._base()})
+        self.denials.append({"tool_name": full_name, "tool_use_id": tid, "tool_input": args})
+        return message
+
     def call_tool(self, name: str, args: dict, fake_result: str) -> tuple[str, bool]:
         tid = self.tool_use(name, args)
-        if self.mcp is not None:
+        full_name = f"mcp__{SERVER}__{name}"
+        content: str | list
+        if not self.is_allowed(full_name):
+            content, is_error = self.deny(tid, full_name, args), True
+        elif self.mcp is not None:
             content, is_error = self.mcp.call(name, args)
         else:
             content, is_error = fake_result, False
         self.tool_result(tid, content, is_error)
         if isinstance(content, list):
-            text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
+            text = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
         else:
-            text = str(content)
+            text = content
         return text, is_error
 
     def result(self, started: float, text: str | None, num_turns: int, *, is_error: bool = False,
@@ -271,7 +329,7 @@ class FakeSession:
         obj: dict = {"type": "result", "subtype": subtype, "is_error": is_error, "duration_ms": duration,
                      "duration_api_ms": duration, "num_turns": num_turns, "stop_reason": "end_turn",
                      **self._base(), "total_cost_usd": self.cost, "usage": usage,
-                     "modelUsage": {self.model: dict(mu)}, "permission_denials": []}
+                     "modelUsage": {self.model: dict(mu)}, "permission_denials": list(self.denials)}
         if text is not None:
             obj["result"] = text
         if errors is not None:
@@ -282,8 +340,7 @@ class FakeSession:
 
     def run_turn(self, scenario: str, text: str) -> None:
         started = time.monotonic()
-        if os.environ.get("FAKE_CLAUDE_INIT_PER_TURN") == "1":
-            self.init()
+        self.denials = []
         if scenario == "tools":
             calls = DEFAULT_TOOL_CALLS
             if os.environ.get("FAKE_CLAUDE_TOOL_CALLS"):
@@ -316,9 +373,14 @@ class FakeSession:
             steps = 5
             for n in range(1, steps + 1):
                 self.assistant({"type": "text", "text": f"Крок {n} з {steps}"})
-                tid = self.tool_use("Wait", {"duration": round(total / steps, 3)})
-                time.sleep(total / steps)
-                self.tool_result(tid, "waited")
+                args = {"duration": round(total / steps, 3)}
+                tid = self.tool_use("Wait", args)
+                full_name = f"mcp__{SERVER}__Wait"
+                if self.is_allowed(full_name):
+                    time.sleep(total / steps)
+                    self.tool_result(tid, "waited")
+                else:
+                    self.tool_result(tid, self.deny(tid, full_name, args), True)
             final = "Повільне завдання виконано."
             self.assistant({"type": "text", "text": final})
             self.result(started, final, steps + 1)
@@ -340,6 +402,11 @@ class FakeSession:
         elif scenario == "hang":
             while True:
                 time.sleep(3600)
+        elif scenario == "denied":
+            _, is_error = self.call_tool(DENIED_CALL["name"], dict(DENIED_CALL["arguments"]), "deleted")
+            final = "Не маю дозволу на цю дію." if is_error else "Файл видалено."
+            self.assistant({"type": "text", "text": final})
+            self.result(started, final, 2)
         else:  # answer
             final = f"Відповідь: {text}"
             self.assistant({"type": "thinking", "thinking": "...", "signature": "fake"},
@@ -366,6 +433,16 @@ def pick_scenario(text: str) -> tuple[str, str]:
     return os.environ.get("FAKE_CLAUDE_SCENARIO", "answer"), text
 
 
+def init_mode_from_env() -> str:
+    mode = os.environ.get("FAKE_CLAUDE_INIT", "").strip()
+    if not mode:
+        return "per_turn" if os.environ.get("FAKE_CLAUDE_INIT_PER_TURN") == "1" else "startup"
+    if mode not in INIT_MODES:
+        print(f"fake_claude: unknown FAKE_CLAUDE_INIT={mode!r}, using startup", file=sys.stderr, flush=True)
+        return "startup"
+    return mode
+
+
 def main(argv: list[str]) -> int:
     opts = parse_argv(argv)
     argv_file = os.environ.get("FAKE_CLAUDE_ARGV_FILE")
@@ -383,14 +460,17 @@ def main(argv: list[str]) -> int:
             try:
                 mcp = McpClient(server)
                 mcp_tools = mcp.handshake()
-            except (OSError, RuntimeError, ValueError) as e:
+            except (OSError, EOFError, RuntimeError, ValueError) as e:
                 print(f"fake_claude: MCP server {SERVER} failed: {e}", file=sys.stderr, flush=True)
                 if mcp is not None:
                     mcp.close()
                 mcp, mcp_tools = None, None
 
     session = FakeSession(opts, mcp, mcp_tools)
-    session.init()
+    init_mode = init_mode_from_env()
+    if init_mode != "first_turn":
+        session.init()
+    turns = 0
     try:
         for raw in sys.stdin.buffer:
             try:
@@ -402,6 +482,9 @@ def main(argv: list[str]) -> int:
             if text is None:
                 continue
             scenario, text = pick_scenario(text)
+            if init_mode == "per_turn" or (init_mode == "first_turn" and turns == 0):
+                session.init()
+            turns += 1
             session.run_turn(scenario, text)
     finally:
         if mcp is not None:

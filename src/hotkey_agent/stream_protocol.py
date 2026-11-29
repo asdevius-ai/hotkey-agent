@@ -41,7 +41,15 @@ Output (``--output-format stream-json --verbose``), by top-level ``type``:
   ``overageEnabled``?, ``surpassedThreshold``?, ``unifiedWindows``? {five_hour|seven_day|
   seven_day_overage_included: {utilization, resetsAt, status?, surpassedThreshold?}}, ``errorCode``?:
   credits_required, ...}; emitted when the info changes. Every field except ``status`` may be absent.
-* anything else (``stream_event``, ``prompt_suggestion``, ...) -> :class:`UnknownEvent`.
+* anything else (``stream_event``, ``prompt_suggestion``, ...) -> :class:`UnknownEvent`, whose ``raw`` is
+  cut to :data:`MAX_RAW_CHARS` characters. Consumers must never log raw events (they can hold user data).
+
+``permission_denied`` (verified in the binary): ``{type:"system", subtype:"permission_denied", tool_name,
+tool_use_id, agent_id?, decision_reason_type? ("mode" for dontAsk, "rule", "classifier", ...),
+decision_reason_code?, decision_reason?, message, uuid, session_id}``; emitted when a call is auto-denied
+without a prompt (dontAsk, deny rule, bare ``-p``). ``message`` is also the ``tool_result`` content
+(``is_error: true``), and the turn's ``result.permission_denials`` lists ``{tool_name, tool_use_id,
+tool_input}``.
 """
 
 from __future__ import annotations
@@ -51,6 +59,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 MAX_LINE_BYTES = 10 * 1024 * 1024
+MAX_RAW_CHARS = 2000  # UnknownEvent.raw is truncated to this many characters
 _RAW_PREVIEW = 200
 
 
@@ -79,6 +88,9 @@ class SystemInit:
     model: str
     tools: list[str]
     mcp_servers: list[dict]
+    # "none" with subscription (OAuth) login; another value (e.g. "ANTHROPIC_API_KEY") means an API key
+    # overrides the subscription. None when the field is absent.
+    api_key_source: str | None = None
 
 
 @dataclass
@@ -130,7 +142,11 @@ class SystemOther:
 
 @dataclass
 class UnknownEvent:
-    raw: str
+    raw: str  # at most MAX_RAW_CHARS characters; never log it
+
+    def __post_init__(self) -> None:
+        if len(self.raw) > MAX_RAW_CHARS:
+            self.raw = self.raw[:MAX_RAW_CHARS]
 
 
 Event = SystemInit | AssistantText | ToolUse | ToolResult | RateLimit | ResultEvent | SystemOther | UnknownEvent
@@ -258,6 +274,7 @@ def _parse_obj(obj: dict, line: str) -> list[Event]:
                 model=_str(obj.get("model")),
                 tools=[t for t in tools if isinstance(t, str)] if isinstance(tools, list) else [],
                 mcp_servers=[s for s in servers if isinstance(s, dict)] if isinstance(servers, list) else [],
+                api_key_source=obj["apiKeySource"] if isinstance(obj.get("apiKeySource"), str) else None,
             )]
         return [SystemOther(subtype=subtype, raw=obj)]
     if kind == "assistant":
@@ -320,7 +337,11 @@ def _parse_user(obj: dict) -> list[Event]:
 
 
 def tool_result_text(content: Any) -> str:
-    """Flatten tool_result content: strings as is, text blocks joined by newlines, images -> "[image]"."""
+    """Flatten tool_result content (public API: the session layer reuses it).
+
+    Strings as is (the CLI collapses a single text block to a plain string), text blocks joined by
+    newlines, images -> ``"[image]"``, other blocks -> ``"[<type>]"``, anything else -> JSON.
+    """
     if content is None:
         return ""
     if isinstance(content, str):

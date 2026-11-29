@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -139,3 +140,202 @@ def test_fast_path_runs_locally(app, monkeypatch):
     assert pump(lambda: bool(app.history.list()))
     assert app.history.list()[0].model == "local"
     assert app.running is None
+
+
+# ---------------------------------------------------------------------------------- review fixes
+def _start_hang(app, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "hang")
+    app.session.shutdown()
+    app.session = app._new_session()
+    app.session.start()
+    app.on_submit("довга задача")
+    assert pump(lambda: app.running is not None)
+    time.sleep(0.3)
+
+
+def _kill_and_wait(app):
+    app.kill_switch()
+    assert pump(lambda: app.running is None)
+
+
+def test_question_answer_routed_with_call_id(app, monkeypatch):
+    from hotkey_agent.events import TaskQuestion
+
+    _start_hang(app, monkeypatch)
+    answers = []
+    monkeypatch.setattr(app.control, "answer_question", lambda cid, ans: answers.append((cid, ans)))
+    app._on_question(TaskQuestion(app.running.task_id, "call-7", "Який?", ["а", "б"], False))
+    assert app.running.question_id == "call-7"
+    app.island.answered.emit("б")
+    assert answers == [("call-7", "б")]
+    assert app.running.question_id is None
+    _kill_and_wait(app)
+
+
+def test_confirm_answer_routed_with_call_id(app, monkeypatch):
+    from hotkey_agent.events import TaskConfirm
+
+    _start_hang(app, monkeypatch)
+    answers = []
+    monkeypatch.setattr(app.control, "answer_confirm", lambda cid, allow: answers.append((cid, allow)))
+    app._on_confirm(TaskConfirm(app.running.task_id, "call-9", "Shell", "щось небезпечне"))
+    assert app.running.confirm_id == "call-9"
+    app.island.confirm_answered.emit(False)
+    assert answers == [("call-9", False)]
+    assert app.running.confirm_id is None
+    _kill_and_wait(app)
+
+
+def test_cancel_button_stops_task(app, monkeypatch):
+    _start_hang(app, monkeypatch)
+    app.island.cancel_clicked.emit()
+    assert pump(lambda: app.running is None)
+    assert app.history.list()[0].status == "stopped"
+
+
+def test_tray_pause_blocks_submits_and_holds_running_task(app, monkeypatch):
+    from hotkey_agent.pause import PauseState
+
+    app._on_tray_pause(True)
+    app.on_submit("нове завдання")
+    assert app.running is None and not app.submitting
+    app._on_tray_pause(False)
+
+    _start_hang(app, monkeypatch)
+    app._on_tray_pause(True)
+    assert app.pause.state == PauseState.PAUSED
+    app.pause.auto_resume_s = 0.2
+    time.sleep(0.3)
+    app._pause_tick()
+    app._pause_tick()
+    assert app.pause.state == PauseState.PAUSED       # not auto-resumed while the tray pause is on
+    app.island.resume_clicked.emit()                  # island "Продовжити" lifts the tray pause itself
+    assert not app.agent_paused
+    assert app.pause.state == PauseState.RUNNING
+    _kill_and_wait(app)
+
+
+def test_apply_config_during_task_defers_session_restart(app, monkeypatch):
+    import copy
+
+    _start_hang(app, monkeypatch)
+    restarts = []
+    monkeypatch.setattr(app, "_restart_session", lambda: restarts.append(1))
+    new = copy.deepcopy(app.cfg)
+    new.general.claude_command = [*new.general.claude_command, "--changed"]
+    app.apply_config(new)
+    assert restarts == [] and app.pending_session_restart
+    _kill_and_wait(app)
+    assert restarts == [1] and not app.pending_session_restart
+
+
+def test_apply_config_when_idle_restarts_session_off_gui_thread(app, monkeypatch):
+    import copy
+
+    old = app.session
+    threads = []
+    real_shutdown = old.shutdown
+    monkeypatch.setattr(old, "shutdown", lambda *a, **k: (threads.append(threading.current_thread()),
+                                                          real_shutdown(*a, **k)))
+    new = copy.deepcopy(app.cfg)
+    new.general.claude_command = [*new.general.claude_command, "--changed"]
+    app.apply_config(new)
+    assert app.session is not old and app.session_restarting
+    app.on_submit("щось")
+    assert app.running is None and not app.submitting          # busy while restarting
+    assert pump(lambda: not app.session_restarting)
+    assert threads and threads[0] is not threading.main_thread()
+
+
+def test_kill_during_macro_replay_keeps_island_hidden(app, monkeypatch):
+    from hotkey_agent import macros
+
+    errors = []
+    monkeypatch.setattr(app.island, "set_error", lambda *a, **k: errors.append(a))
+    started = threading.Event()
+
+    def fake_replay(m, execute=None, should_stop=None):
+        started.set()
+        while not should_stop():
+            time.sleep(0.01)
+        return macros.ReplayResult(False, "stopped", 0, stopped=True)
+
+    monkeypatch.setattr(macros, "replay", fake_replay)
+    m = macros.Macro(name="m", kind="replay", command="виконай макрос")
+    app._run_macro(m)
+    assert app.replaying
+    assert started.wait(2)
+    app.on_submit("ще одне")
+    assert errors and not app.submitting                       # replay counts as busy
+    errors.clear()
+    app.kill_switch()
+    assert pump(lambda: not app.replaying)
+    assert errors == [] and app.running is None and not app.submitting
+    assert app.island.state.name in ("HIDDEN", "HIDING")
+
+
+def test_cancel_button_stops_replay(app, monkeypatch):
+    from hotkey_agent import macros
+
+    def fake_replay(m, execute=None, should_stop=None):
+        while not should_stop():
+            time.sleep(0.01)
+        return macros.ReplayResult(False, "stopped", 0, stopped=True)
+
+    monkeypatch.setattr(macros, "replay", fake_replay)
+    app._run_macro(macros.Macro(name="m", kind="replay", command="c"))
+    app.island.cancel_clicked.emit()
+    assert app.stop_replay.is_set()
+    assert pump(lambda: not app.replaying)
+    assert app.running is None
+
+
+def test_update_error_mapping(app, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from hotkey_agent import updater
+    from hotkey_agent.i18n import t
+
+    assert app.update_error_text(updater.ChecksumError("x")) == t("update.checksum_mismatch")
+    assert app.update_error_text(updater.DownloadCancelled("x")) is None
+    assert app.update_error_text(updater.UpdateError("boom")) == t("update.check_failed")
+    assert app.update_error_text(OSError("disk")) == t("update.check_failed")
+
+    shown = []
+    monkeypatch.setattr(app.tray, "show_message", lambda title, msg: shown.append(msg))
+    app._update_result(None, True, True)
+    app._update_result(None, True, False)
+    app._update_result(None, False, True)                      # silent background check
+    assert shown == [t("update.check_failed"), t("update.up_to_date")]
+
+    shown.clear()
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes))
+    info = updater.UpdateInfo("9.9.9", "https://github.com/x", None, None, None, "")
+    for exc in (updater.ChecksumError("sha"), updater.DownloadCancelled("c"), updater.UpdateError("net")):
+        monkeypatch.setattr(updater, "download", lambda *a, _e=exc, **k: (_ for _ in ()).throw(_e))
+        app._update_result(info, True)
+        pump(lambda: False, timeout=0.4)
+    assert shown == [t("update.checksum_mismatch"), t("update.check_failed")]
+
+
+def test_history_repeat_respects_busy_and_captures_foreground(app, monkeypatch):
+    submitted = []
+    monkeypatch.setattr(app, "on_submit", lambda text: submitted.append(text))
+    captured = []
+    monkeypatch.setattr(app, "_capture_foreground", lambda: captured.append(1))
+    app.submitting = True
+    app._repeat_from_history("повтори")
+    pump(lambda: False, timeout=0.4)
+    assert submitted == []
+    app.submitting = False
+    app._repeat_from_history("повтори")
+    assert pump(lambda: bool(submitted))
+    assert submitted == ["повтори"] and captured == [1]
+
+
+def test_settings_window_is_reused(app):
+    app.show_settings()
+    first = app._windows["settings"]
+    app.show_settings()
+    assert app._windows["settings"] is first
+    first.hide()

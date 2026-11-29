@@ -11,6 +11,7 @@ update checks) runs on worker threads and comes back through `Bridge.call`.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sys
@@ -119,6 +120,11 @@ class App(QObject):
         self.agent_paused = False           # tray "Пауза"
         self.submit_gen = 0                 # bumped by kill-switch: stale submit workers are discarded
         self.submitting = False             # between Enter and the task start / local result
+        self.replaying = False              # a replay macro is running on a worker thread
+        self.replay_killed = False          # kill-switch fired during the replay: keep the island hidden
+        self.pending_session_restart = False  # settings changed while a task ran: restart after it ends
+        self.session_restarting = False     # old session shutting down / new one starting (worker thread)
+        self._quitting = False
         self.keys_for_island = False        # island expects typing: keyboard is not "intervention"
         self._windows: dict[str, object] = {}
 
@@ -161,7 +167,7 @@ class App(QObject):
         self.island.submitted.connect(self.on_submit)
         self.island.answered.connect(self._on_answered)
         self.island.confirm_answered.connect(self._on_confirm_answered)
-        self.island.resume_clicked.connect(self.pause.resume_now)
+        self.island.resume_clicked.connect(self._on_island_resume)
         self.island.cancel_clicked.connect(lambda: self.stop_task("cancelled"))
         self.island.open_history.connect(self.show_history)
         self.island.save_macro.connect(lambda: self.offer_save_macro(""))
@@ -184,6 +190,7 @@ class App(QObject):
                 # Deny every further tool call and stop replays right now, without waiting for the GUI thread.
                 self.submit_gen += 1
                 self.stop_replay.set()
+                self.replay_killed = True
                 self.control.kill()
             self.bridge.run(lambda: self._on_hotkey(name))
 
@@ -222,11 +229,19 @@ class App(QObject):
             self.show_input()
 
     def show_input(self) -> None:
-        if self.running is not None or self.submitting:
+        if self._busy():
             return  # one task at a time; the island already shows its progress
         if self.agent_paused:
             self.tray.show_message(t("common.app_name"), t("tray.menu.paused_hint"))
             return
+        self._capture_foreground()
+        recent = [r.prompt for r in self.history.list(limit=50)] if self.history else []
+        self.island.show_input(list(reversed(recent)), self.prev_hwnd)
+
+    def _busy(self) -> bool:
+        return self.running is not None or self.submitting or self.replaying or self.session_restarting
+
+    def _capture_foreground(self) -> None:
         try:
             from hotkey_agent.win32.monitors import foreground_window
             from hotkey_agent.win32.window_style import is_own_process_window
@@ -235,13 +250,13 @@ class App(QObject):
             self.prev_hwnd = None if (not hwnd or is_own_process_window(hwnd)) else hwnd
         except Exception:  # noqa: BLE001
             self.prev_hwnd = None
-        recent = [r.prompt for r in self.history.list(limit=50)] if self.history else []
-        self.island.show_input(list(reversed(recent)), self.prev_hwnd)
 
     def kill_switch(self) -> None:
         self.submit_gen += 1
         self.submitting = False
         self.stop_replay.set()
+        if self.replaying:
+            self.replay_killed = True
         if self.running is not None:
             self.running.killed = True
             self.stop_task("killed")
@@ -253,7 +268,7 @@ class App(QObject):
         if not text:
             self.island.hide_animated()
             return
-        if self.running is not None or self.submitting:
+        if self._busy():
             self.island.set_error(t("error.busy"))
             return
         if self.agent_paused:
@@ -267,6 +282,10 @@ class App(QObject):
         if macro is not None:
             self._run_macro(macro)
             return
+        self._spawn_submit(text, "", use_fast_path=True)
+
+    def _spawn_submit(self, text: str, extra: str, use_fast_path: bool) -> None:
+        """Worker: fast-path match (optional), context gathering, then `_start_llm` on the GUI thread."""
         cfg_ctx, hwnd = self.cfg.context, self.prev_hwnd
         self.submitting = True
         gen = self.submit_gen
@@ -284,10 +303,11 @@ class App(QObject):
 
         def work() -> None:
             match = None
-            try:
-                match = self.fast.match(text)
-            except Exception:  # noqa: BLE001
-                log.exception("fast path match failed")
+            if use_fast_path:
+                try:
+                    match = self.fast.match(text)
+                except Exception:  # noqa: BLE001
+                    log.exception("fast path match failed")
             if match is not None:
                 ok, msg = True, match.reply
                 for act in match.actions:
@@ -305,11 +325,12 @@ class App(QObject):
                 ctx_text = context.format_for_prompt(bundle)
             except Exception:  # noqa: BLE001
                 ctx_text = ""
-            finish(lambda: self._start_llm(text, ctx_text))
+            finish(lambda: self._start_llm(text, ctx_text, extra))
 
         run_in_thread("submit", work)
 
     def _local_done(self, text: str, ok: bool, msg: str) -> None:
+        self._apply_pending_restart()
         rec_id = self._add_history(text, msg, msg, "success" if ok else "error", "local", 0)
         if ok:
             self.island.set_done(msg, rec_id, False)
@@ -317,7 +338,7 @@ class App(QObject):
             self.island.set_error(msg)
 
     def _start_llm(self, text: str, ctx_text: str, extra: str = "") -> None:
-        if self.running is not None:
+        if self.running is not None or self.session_restarting:
             self.island.set_error(t("error.busy"))
             return
         model, body = route_model(text, self.cfg.general.default_model)
@@ -348,6 +369,8 @@ class App(QObject):
             self._submit_llm_from_macro(m, "")
             return
         self.stop_replay.clear()
+        self.replay_killed = False
+        self.replaying = True
         self.island.set_running(t("macro.replaying", name=m.name), "local", time.monotonic())
 
         def work() -> None:
@@ -357,6 +380,11 @@ class App(QObject):
         run_in_thread("macro", work)
 
     def _macro_done(self, m: macros.Macro, res: macros.ReplayResult) -> None:
+        self.replaying = False
+        if self.replay_killed:
+            self.replay_killed = False
+            self.island.hide_animated()   # kill-switch: no result, no fallback to the LLM
+            return
         if res.ok:
             self.macro_store.record_use(m.name)
             self._local_done(m.command, True, res.message)
@@ -369,7 +397,8 @@ class App(QObject):
             self._submit_llm_from_macro(m, t("macro.steps_already_done", steps=done))
 
     def _submit_llm_from_macro(self, m: macros.Macro, extra: str) -> None:
-        self._start_llm(m.command, "", extra)
+        # Same path as a normal submit (context gathering on a worker), minus the fast path.
+        self._spawn_submit(m.command, extra, use_fast_path=False)
 
     def offer_save_macro(self, suggested: str) -> None:
         from hotkey_agent.ui.macro_confirm import MacroSaveDialog
@@ -435,10 +464,38 @@ class App(QObject):
         self.hooks.stop()
         self.edge.hide_frame()
         self.tray.set_busy(False)
+        self._apply_pending_restart()
+
+    def _apply_pending_restart(self) -> None:
+        if self.pending_session_restart and self.running is None:
+            self.pending_session_restart = False
+            self._restart_session()
+
+    def _restart_session(self) -> None:
+        """Replace the Claude session; blocking shutdown/start run on a worker, submits get error.busy."""
+        old, new = self.session, self._new_session()
+        self.session = new
+        self.session_restarting = True
+
+        def work() -> None:
+            try:
+                old.shutdown()
+                if not self._quitting:
+                    new.start()
+            except Exception:  # noqa: BLE001
+                log.exception("session restart failed")
+            self.bridge.run(self._session_restarted)
+
+        run_in_thread("session-restart", work)
+
+    def _session_restarted(self) -> None:
+        self.session_restarting = False
 
     def stop_task(self, reason: str) -> None:
         run = self.running
         if run is None:
+            if self.replaying:
+                self.stop_replay.set()   # island cancel button during a replay
             return
         self.control.kill()
         self.pause.cancel()
@@ -462,10 +519,17 @@ class App(QObject):
         if self.pause.state == PauseState.PAUSED:
             self.island.set_paused(self.pause.seconds_left())
 
+    def _on_island_resume(self) -> None:
+        if self.agent_paused:
+            self._on_tray_pause(False)   # tray pause is only lifted by an explicit resume
+        else:
+            self.pause.resume_now()
+
     def _on_tray_pause(self, paused: bool) -> None:
         self.agent_paused = paused
         self.tray.set_paused(paused)
         if paused and self.running is not None:
+            self.tray.show_message(t("common.app_name"), t("tray.menu.paused_hint"))
             self.pause.on_real_input()
             self._pause_timer.start()
         elif not paused and self.running is not None:
@@ -524,7 +588,7 @@ class App(QObject):
         win = self._windows.get("history")
         if win is None:
             win = HistoryWindow(self.history)
-            win.repeat_requested.connect(lambda text: (win.hide(), self.on_submit(text)))
+            win.repeat_requested.connect(self._repeat_from_history)
             self._windows["history"] = win
         win.refresh()
         if record_id is not None:
@@ -533,10 +597,35 @@ class App(QObject):
         win.raise_()
         win.activateWindow()
 
+    def _repeat_from_history(self, text: str) -> None:
+        win = self._windows.get("history")
+        if win is not None:
+            win.hide()
+        if self._busy():
+            self.island.set_error(t("error.busy"))
+            return
+        if self.agent_paused:
+            self.island.set_error(t("tray.menu.paused_hint"))
+            return
+
+        def go() -> None:
+            self._capture_foreground()   # same context target as show_input
+            self.on_submit(text)
+
+        QTimer.singleShot(200, go)       # let Windows hand focus back to the previous window
+
     # --------------------------------------------------------------- settings
     def show_settings(self) -> None:
         from hotkey_agent.ui.settings_window import SettingsWindow
 
+        win = self._windows.get("settings")
+        if win is not None:
+            if not win.isVisible():
+                win.load(self.cfg)
+            win.show()
+            win.raise_()
+            win.activateWindow()
+            return
         win = SettingsWindow(self.cfg, self.macro_store)
         win.saved.connect(self.apply_config)
         win.open_fast_rules.connect(lambda: self._open_path(paths.fast_path_rules_path()))
@@ -577,12 +666,12 @@ class App(QObject):
             self.history.close()
             self.history = None
         self.usage = UsageMeter(paths.usage_path(), new.usage)
-        if (old.tools, old.general.claude_command, old.general.uvx_command, old.session) != \
-                (new.tools, new.general.claude_command, new.general.uvx_command, new.session) \
-                and self.running is None:
-            self.session.shutdown()
-            self.session = self._new_session()
-            self.session.start()
+        if (old.tools, old.general.claude_command, old.general.uvx_command, old.session) != (
+                new.tools, new.general.claude_command, new.general.uvx_command, new.session):
+            if self.running is not None or self.submitting or self.replaying:
+                self.pending_session_restart = True   # applied when the task ends (_finish_local_state)
+            else:
+                self._restart_session()
         if (old.general.autostart, old.general.admin_mode) != (new.general.autostart, new.general.admin_mode):
             def work() -> None:
                 from hotkey_agent import autostart
@@ -615,22 +704,48 @@ class App(QObject):
             config.save_config(self.cfg)
 
     # ---------------------------------------------------------------- updates
+    @staticmethod
+    def updater_check() -> tuple[object | None, bool]:
+        """(info, failed). `updater.check_latest` returns None for both "up to date" and "failed", so the
+        request is repeated here to tell them apart (the updater module itself stays untouched)."""
+        from hotkey_agent import updater
+
+        try:
+            with updater._open(updater.API_URL, updater.API_HOSTS, 10, "application/vnd.github+json") as resp:
+                raw = resp.read(updater._MAX_JSON)
+            return updater.parse_release(json.loads(raw.decode("utf-8"))), False
+        except Exception as exc:  # noqa: BLE001 - network, HTTP, JSON: never fatal
+            log.warning("update check failed: %s", type(exc).__name__)
+            return None, True
+
+    @staticmethod
+    def update_error_text(exc: BaseException) -> str | None:
+        """User-facing text for an updater error; None when nothing should be shown (cancelled)."""
+        from hotkey_agent import updater
+
+        if isinstance(exc, updater.DownloadCancelled):
+            return None
+        if isinstance(exc, updater.ChecksumError):
+            return t("update.checksum_mismatch")
+        return t("update.check_failed")
+
     def check_updates(self, manual: bool) -> None:
         try:
-            from hotkey_agent import updater
+            from hotkey_agent import updater  # noqa: F401
         except ImportError:
             return
 
         def work() -> None:
-            info = updater.check_latest()
-            self.bridge.run(lambda: self._update_result(info, manual))
+            info, failed = self.updater_check()
+            self.bridge.run(lambda: self._update_result(info, manual, failed))
 
         run_in_thread("update-check", work)
 
-    def _update_result(self, info: object, manual: bool) -> None:
+    def _update_result(self, info: object, manual: bool, failed: bool = False) -> None:
         if info is None:
             if manual:
-                self.tray.show_message(t("common.app_name"), t("update.up_to_date"))
+                key = "update.check_failed" if failed else "update.up_to_date"
+                self.tray.show_message(t("common.app_name"), t(key))
             return
         version = getattr(info, "version", "?")
         ans = QMessageBox.question(None, t("common.app_name"), t("update.download_question", version=version))
@@ -646,8 +761,11 @@ class App(QObject):
                 self.bridge.run(lambda: (self.tray.show_message(t("common.app_name"), t("update.checksum_ok")),
                                          self._open_path(path.parent)))
             except Exception as e:  # noqa: BLE001
-                msg = str(e)
-                self.bridge.run(lambda: self.tray.show_message(t("common.app_name"), msg))
+                log.warning("update download failed: %s", type(e).__name__)
+                msg = self.update_error_text(e) if isinstance(e, (updater.UpdateError, OSError)) \
+                    else t("update.check_failed")
+                if msg is not None:
+                    self.bridge.run(lambda: self.tray.show_message(t("common.app_name"), msg))
 
         run_in_thread("update-download", work)
 
@@ -666,6 +784,7 @@ class App(QObject):
             log.warning("cannot open %s", Path(p).name)
 
     def quit(self) -> None:
+        self._quitting = True
         self.stop_replay.set()
         for fn in (self.hotkeys.stop, self.hooks.stop, self.session.shutdown, self.ipc.stop, self.edge.hide_frame,
                    self.tray.hide):

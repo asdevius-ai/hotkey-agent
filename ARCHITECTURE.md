@@ -29,8 +29,11 @@ hotkey-agent.exe (GUI, PySide6, single instance)
 * Frozen build ships TWO exes in one PyInstaller one-folder dist: `hotkey-agent.exe` (windowed GUI) and
   `hk-mcp-proxy.exe` (console subsystem, reliable stdio). From source the proxy is
   `[sys.executable, "-m", "hotkey_agent.mcp_proxy"]`.
-* `claude` children are assigned to a Win32 Job Object with KILL_ON_JOB_CLOSE, so a GUI crash leaves no
-  orphaned claude / proxy / windows-mcp processes.
+* NO kill-on-close Job Object and NO whole-tree kills: programs the agent opens for the user (Notepad,
+  a browser...) are descendants of windows-mcp and must survive kill-switch / cancel / exit. Use
+  `procutil.kill_infra_tree(pid)` (kills only claude/proxy/uv/python/windows-mcp/powershell/conhost and
+  never descends into other programs). A GUI crash closes the pipes: claude gets stdin EOF and exits,
+  the proxy gets stdin EOF and kills its upstream with `kill_infra_tree`.
 
 ## 2. Package layout and ownership
 
@@ -43,6 +46,7 @@ hotkey-agent.exe (GUI, PySide6, single instance)
 | `config.py` | dataclass config, TOML load/save, defaults, validation | implementer (2a) |
 | `i18n/__init__.py`, `i18n/uk.py` | `t(key, **fmt)`, Ukrainian strings | implementer (2a); later keys added by orchestrator |
 | `logging_setup.py` | rotating logs, command/tool-call log toggle | implementer (2a) |
+| `procutil.py` | infrastructure-only process-tree kill (§1) | orchestrator |
 | `tool_policy.py` | whitelist defaults, PAUSE_TOOLS, destructive-call check (single source of truth) | orchestrator |
 | `events.py` | TaskEvent dataclasses (§7) shared by session, app, UI | hard-problems (2a) |
 | `history.py` | SQLite history | implementer (2a) |
@@ -204,7 +208,7 @@ an empty cwd keeps the user's own hooks/settings out of agent sessions). Never
 `--dangerously-skip-permissions`, never `--bare` (it disables subscription OAuth).
 Env for the child: inherited + `MCP_TIMEOUT=180000` (first uvx run downloads Python 3.14 + deps) and
 `MCP_TOOL_TIMEOUT=900000` (a gated call may wait for pause/confirm). cwd = `workspace_dir()`. Child
-created with `CREATE_NO_WINDOW` and put into the Job Object. Crash -> `SessionStatus(crashed)`, running
+created with `CREATE_NO_WINDOW` (no Job Object, see §1). Crash -> `SessionStatus(crashed)`, running
 task finishes with `error`, restart with exponential backoff (1,2,4..max). Process is rotated (fresh one
 started, old closed) after `idle_rotate_minutes` idle or after `max_turns_per_process` TASKS.
 `short` = first sentence of the result, <= 200 chars.

@@ -59,3 +59,10 @@ def test_set_language_unknown_falls_back():
     i18n.set_language("xx")
     assert i18n.get_language() == "uk"
     assert i18n.t("common.ok") == uk.STRINGS["common.ok"]
+
+
+def test_wording_conventions():
+    text = "\n".join(uk.STRINGS.values())
+    for banned in ("Логи", "Клікаю", "Уточнюю в користувача", "(зір)", "оєднання", "макроса"):
+        assert banned not in text, banned
+    assert uk.STRINGS["tray.menu.logs"] == uk.STRINGS["settings.section.logging"] == "Журнали"

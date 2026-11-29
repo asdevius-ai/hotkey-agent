@@ -58,16 +58,36 @@ def test_args_truncated():
     assert "x" * 400 not in line and line.endswith("...")
 
 
-def test_disabled_logs_only_warnings():
+def test_disabled_creates_no_files(capsys):
     ls.setup_logging(LoggingCfg(enabled=False))
     log = logging.getLogger("hotkey_agent.y")
     log.info("quiet-info")
     log.warning("loud-warning")
     ls.log_command("t", "secret cmd", "haiku")
     ls.log_tool_call("t", "Click", {}, True, 1)
-    app = _read("hotkey-agent.log")
-    assert "loud-warning" in app and "quiet-info" not in app
-    assert _read("audit.log") == ""
+    assert not any(isinstance(h, logging.FileHandler) for h in logging.getLogger("hotkey_agent").handlers)
+    assert not list(paths.logs_dir().glob("*.log*"))
+    assert capsys.readouterr().err == ""
+
+
+def test_disabled_with_console_warns_on_stderr_only(capsys):
+    ls.setup_logging(LoggingCfg(enabled=False), console=True)
+    log = logging.getLogger("hotkey_agent.y")
+    log.info("quiet-info")
+    log.warning("loud-warning")
+    err = capsys.readouterr().err
+    assert "loud-warning" in err and "quiet-info" not in err
+    assert not list(paths.logs_dir().glob("*.log*"))
+
+
+def test_custom_name_uses_own_log_and_no_audit():
+    ls.setup_logging(LoggingCfg(), name="hotkey-agent-cli")
+    logging.getLogger("hotkey_agent.x").info("from-cli")
+    ls.log_command("t", "cmd-from-cli", "haiku")
+    assert "from-cli" in _read("hotkey-agent-cli.log")
+    assert not (paths.logs_dir() / "audit.log").exists()
+    assert not (paths.logs_dir() / "hotkey-agent.log").exists()
+    assert not any(isinstance(h, logging.FileHandler) for h in logging.getLogger(ls.AUDIT_LOGGER).handlers)
 
 
 def test_tool_calls_toggle_keeps_commands():

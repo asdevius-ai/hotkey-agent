@@ -113,3 +113,39 @@ def test_defaults_do_not_share_lists():
     a, b = Config(), Config()
     a.tools.whitelist.append("Z")
     assert "Z" not in b.tools.whitelist
+
+
+def test_non_finite_floats_use_default(tmp_path, caplog):
+    p = tmp_path / "c.toml"
+    p.write_text("[pause]\nauto_resume_seconds = nan\n[island]\nanswer_seconds = inf\n"
+                 "[usage]\nbudget_usd_5h = -inf\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        cfg = load_config(p)
+    assert cfg.pause.auto_resume_seconds == 4.0
+    assert cfg.island.answer_seconds == 5.0
+    assert cfg.usage.budget_usd_5h == 5.0
+    assert "pause.auto_resume_seconds" in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["latest", "1", "1.2.3.4.5", "1.0; rm -rf", "v1.2", "1.2.x", " 1.2"])
+def test_windows_mcp_version_validated(tmp_path, bad):
+    p = tmp_path / "c.toml"
+    p.write_text(f'[tools]\nwindows_mcp_version = "{bad}"\n', encoding="utf-8")
+    assert load_config(p).tools.windows_mcp_version == "0.9.0"
+
+
+@pytest.mark.parametrize("good", ["0.9", "1.2.3", "1.2.3.4"])
+def test_windows_mcp_version_accepted(tmp_path, good):
+    p = tmp_path / "c.toml"
+    p.write_text(f'[tools]\nwindows_mcp_version = "{good}"\n', encoding="utf-8")
+    assert load_config(p).tools.windows_mcp_version == good
+
+
+def test_non_table_section_uses_defaults(tmp_path, caplog):
+    p = tmp_path / "c.toml"
+    p.write_text('island = 5\ncdp = "x"\n[pause]\nenabled = false\n', encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        cfg = load_config(p)
+    assert cfg.island == Config().island and cfg.cdp == Config().cdp
+    assert cfg.pause.enabled is False
+    assert "[island]" in caplog.text

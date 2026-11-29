@@ -14,7 +14,7 @@ import time
 from hotkey_agent import paths
 from hotkey_agent.config import LoggingCfg
 
-APP_LOG = "hotkey-agent.log"
+DEFAULT_NAME = "hotkey-agent"
 AUDIT_LOG = "audit.log"
 AUDIT_LOGGER = "hotkey_agent.audit"
 MAX_BYTES = 2 * 1024 * 1024
@@ -37,7 +37,13 @@ def _reset(logger: logging.Logger) -> None:
         h.close()
 
 
-def setup_logging(cfg: LoggingCfg, console: bool = False) -> None:
+def setup_logging(cfg: LoggingCfg, console: bool = False, name: str = DEFAULT_NAME) -> None:
+    """Configure logging for one process.
+
+    The app log is `<name>.log`. The audit log (`audit.log`) is written only by the default GUI
+    process; other names (e.g. a helper CLI) get no audit handler. With `cfg.enabled` false no file
+    handlers are created at all; only WARNING+ goes to stderr, and only if `console` is set.
+    """
     _state["enabled"] = bool(cfg.enabled)
     _state["tool_calls"] = bool(cfg.log_tool_calls)
 
@@ -45,21 +51,24 @@ def setup_logging(cfg: LoggingCfg, console: bool = False) -> None:
     _reset(root)
     level = logging.INFO if cfg.enabled else logging.WARNING
     root.setLevel(level)
-    fh = _rotating(APP_LOG)
-    fh.setFormatter(logging.Formatter(_FMT))
-    fh.setLevel(level)
-    root.addHandler(fh)
+    if cfg.enabled:
+        fh = _rotating(f"{name}.log")
+        fh.setFormatter(logging.Formatter(_FMT))
+        root.addHandler(fh)
     if console:
         ch = logging.StreamHandler(sys.stderr)
         ch.setFormatter(logging.Formatter(_FMT))
+        ch.setLevel(level)
         root.addHandler(ch)
+    if not root.handlers:
+        root.addHandler(logging.NullHandler())
 
     # The audit logger is a child of "hotkey_agent" but must not leak into the app log.
     audit = logging.getLogger(AUDIT_LOGGER)
     _reset(audit)
     audit.setLevel(logging.INFO)
     audit.propagate = False
-    if cfg.enabled:
+    if cfg.enabled and name == DEFAULT_NAME:
         ah = _rotating(AUDIT_LOG)
         ah.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
         audit.addHandler(ah)
@@ -68,6 +77,7 @@ def setup_logging(cfg: LoggingCfg, console: bool = False) -> None:
 
 
 def log_command(task_id: str, text: str, model: str) -> None:
+    """Audit-log a command. `text` is the raw typed command only, never the prompt with context."""
     if not _state["enabled"]:
         return
     logging.getLogger(AUDIT_LOGGER).info(

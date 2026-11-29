@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
+import math
 import os
+import re
 import tempfile
 import time
 import tomllib
@@ -138,6 +140,8 @@ _RANGES: dict[tuple[str, str], tuple[float | None, float | None]] = {
     ("logging", "retention_days"): (1, None),
 }
 
+_VERSION_RE = re.compile(r"\d+(\.\d+){1,3}")
+
 
 def _check(value: Any, default: Any, section: str, key: str) -> Any:
     """Return value if it has the right type for `default`, else the default (with a warning)."""
@@ -150,8 +154,11 @@ def _check(value: Any, default: Any, section: str, key: str) -> Any:
         ok = isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
             value = float(value)
+            ok = math.isfinite(value)
     elif isinstance(default, str):
         ok = isinstance(value, str) and value != ""
+        if ok and (section, key) == ("tools", "windows_mcp_version"):
+            ok = _VERSION_RE.fullmatch(value) is not None
     elif isinstance(default, list):
         ok = isinstance(value, list) and all(isinstance(x, str) and x for x in value)
         if ok and not value and key.endswith("_command"):

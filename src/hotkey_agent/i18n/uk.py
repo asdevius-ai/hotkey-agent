@@ -48,7 +48,7 @@ STRINGS: dict[str, str] = {
     "island.open_history": "Відкрити в історії",
 
     # ---- step (human-readable tool steps) ----
-    "step.click": "Клікаю",
+    "step.click": "Клацаю",
     "step.type": "Друкую текст",
     "step.scroll": "Прокручую",
     "step.move": "Переміщую курсор",
@@ -67,7 +67,7 @@ STRINGS: dict[str, str] = {
     "step.multiedit": "Заповнюю кілька полів",
     "step.display": "Перевіряю екрани",
     "step.thinking": "Думаю…",
-    "step.ask": "Уточнюю в користувача",
+    "step.ask": "Маю запитання",
     "step.confirm": "Прошу підтвердити: {action}",
     "step.generic": "Виконую крок: {tool}",
 
@@ -76,7 +76,7 @@ STRINGS: dict[str, str] = {
     "tray.menu.history": "Історія",
     "tray.menu.pause": "Пауза",
     "tray.menu.resume": "Відновити",
-    "tray.menu.logs": "Логи",
+    "tray.menu.logs": "Журнали",
     "tray.menu.quit": "Вийти",
     "tray.tooltip.title": "Hotkey Agent",
     "tray.tooltip.used": "Витрачено: {used}",
@@ -104,7 +104,7 @@ STRINGS: dict[str, str] = {
     "settings.section.usage": "Ліміти витрат",
     "settings.section.history": "Історія",
     "settings.section.logging": "Журнали",
-    "settings.general.default_model": "Модель за замовчуванням",
+    "settings.general.default_model": "Типова модель",
     "settings.general.autostart": "Запускати разом з Windows",
     "settings.general.admin_mode": "Режим адміністратора",
     "settings.general.admin_mode_warning": (
@@ -118,14 +118,14 @@ STRINGS: dict[str, str] = {
     "settings.general.language": "Мова інтерфейсу",
     "settings.hotkeys.show_input": "Відкрити поле команди",
     "settings.hotkeys.kill_switch": "Аварійна зупинка",
-    "settings.hotkeys.conflict": "Поєднання {hotkey} уже зайняте іншою програмою. Оберіть інше.",
-    "settings.hotkeys.invalid": "Некоректне поєднання клавіш",
-    "settings.hotkeys.press_new": "Натисніть нове поєднання…",
+    "settings.hotkeys.conflict": "Сполучення {hotkey} уже зайняте іншою програмою. Оберіть інше.",
+    "settings.hotkeys.invalid": "Некоректне сполучення клавіш",
+    "settings.hotkeys.press_new": "Натисніть нове сполучення…",
     "settings.island.answer_seconds": "Показувати відповідь, с",
     "settings.island.max_width": "Максимальна ширина, px",
     "settings.island.max_height": "Максимальна висота, px",
-    "settings.pause.enabled": "Ставити на паузу, коли я керую мишею чи клавіатурою",
-    "settings.pause.auto_resume_seconds": "Автопродовження через, с",
+    "settings.pause.enabled": "Пауза, коли ви користуєтеся мишею чи клавіатурою",
+    "settings.pause.auto_resume_seconds": "Продовжувати автоматично через, с",
     "settings.edge_frame.enabled": "Показувати рамку по краю екрана під час роботи",
     "settings.context.active_window": "Передавати назву активного вікна",
     "settings.context.selected_text": "Передавати виділений текст",
@@ -134,7 +134,7 @@ STRINGS: dict[str, str] = {
     "settings.context.selection_copy_fallback": "Копіювати виділене через Ctrl+C, якщо інакше не вийшло",
     "settings.context.privacy_note": "Контекст передається в Claude разом із командою. Не вмикайте зайве.",
     "settings.tools.windows_mcp_version": "Версія Windows-MCP",
-    "settings.tools.vision_fallback": "Дозволити знімки екрана (зір)",
+    "settings.tools.vision_fallback": "Дозволити знімки екрана",
     "settings.tools.vision_warning": (
         "Знімки екрана надсилаються в Claude і можуть містити конфіденційні дані. "
         "Вмикайте, лише коли текстового опису екрана замало."
@@ -208,7 +208,7 @@ STRINGS: dict[str, str] = {
 
     # ---- macro ----
     "macro.save_title": "Зберегти як макрос",
-    "macro.name": "Назва макроса",
+    "macro.name": "Назва макросу",
     "macro.name_placeholder": "Наприклад: Щоденний звіт",
     "macro.invocation": "Фраза для запуску",
     "macro.kind": "Тип",
@@ -218,8 +218,8 @@ STRINGS: dict[str, str] = {
     "macro.kind.prompt_hint": "Запит щоразу виконується заново через ШІ.",
     "macro.saved": "Макрос «{name}» збережено",
     "macro.name_exists": "Макрос з назвою «{name}» уже існує",
-    "macro.name_empty": "Вкажіть назву макроса",
-    "macro.confirm_title": "Підтвердьте дії макроса",
+    "macro.name_empty": "Вкажіть назву макросу",
+    "macro.confirm_title": "Підтвердьте дії макросу",
     "macro.confirm_intro": "Макрос «{name}» виконає такі дії:",
     "macro.confirm_run": "Запустити",
     "macro.confirm_powershell": "Макрос виконує команди PowerShell. Вони можуть змінювати файли й налаштування. Перегляньте їх перед запуском.",
@@ -269,7 +269,7 @@ STRINGS: dict[str, str] = {
     "error.killed": "Зупинено аварійною клавішею",
     "error.cancelled": "Скасовано",
     "error.timeout": "Час очікування вичерпано",
-    "error.hotkey_conflict": "Поєднання {hotkey} зайняте іншою програмою",
+    "error.hotkey_conflict": "Сполучення {hotkey} зайняте іншою програмою",
     "error.ipc": "Не вдалося зв'язатися з внутрішнім сервісом",
     "error.generic": "Щось пішло не так: {message}",
     "error.tool_denied": "Інструмент {tool} заборонено налаштуваннями",

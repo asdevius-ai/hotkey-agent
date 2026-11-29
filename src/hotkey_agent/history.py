@@ -95,21 +95,39 @@ def _row_to_record(row: tuple[Any, ...]) -> HistoryRecord:
     return HistoryRecord(**dict(zip(_COLUMNS, row, strict=True)))
 
 
+class _CorruptDatabase(Exception):
+    pass
+
+
+_CORRUPTION_MARKERS = ("not a database", "malformed", "file is encrypted")
+
+
+def _is_corruption(exc: sqlite3.DatabaseError) -> bool:
+    if isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return any(m in msg for m in _CORRUPTION_MARKERS)
+
+
 class HistoryDB:
     """Thread-safe SQLite history. All access is serialised by an internal lock."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, timeout: float = 5.0) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._timeout = timeout
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = self._open_with_recovery()
 
     # -- open / recovery -------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, check_same_thread=False)
+        conn = sqlite3.connect(self.path, timeout=self._timeout, check_same_thread=False)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            result = conn.execute("PRAGMA quick_check").fetchall()
+            if result != [("ok",)]:
+                raise _CorruptDatabase("quick_check failed")
             _migrate(conn)
         except BaseException:
             conn.close()
@@ -119,8 +137,15 @@ class HistoryDB:
     def _open_with_recovery(self) -> sqlite3.Connection:
         try:
             return self._connect()
-        except sqlite3.DatabaseError as exc:  # corrupt / not a database
-            log.warning("History DB %s is unusable (%s); starting fresh", self.path, exc)
+        except _CorruptDatabase as exc:
+            reason: object = exc
+        except sqlite3.OperationalError:
+            raise  # locked / unable to open: not corruption, never touch the file
+        except sqlite3.DatabaseError as exc:
+            if not _is_corruption(exc):
+                raise
+            reason = exc
+        log.warning("History DB %s is corrupt (%s); moving it aside", self.path.name, reason)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         bad = self.path.with_name(f"{self.path.name}.bad-{stamp}")
         n = 1
@@ -129,9 +154,9 @@ class HistoryDB:
             n += 1
         try:
             self.path.replace(bad)
-        except OSError as exc:
-            log.warning("Could not move corrupt history DB aside: %s", exc)
-            self.path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("Could not move corrupt history DB %s aside", self.path.name)
+            raise  # never delete the main DB file
         for suffix in ("-wal", "-shm"):
             Path(str(self.path) + suffix).unlink(missing_ok=True)
         return self._connect()

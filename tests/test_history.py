@@ -218,3 +218,48 @@ def test_corrupt_twice_keeps_both_backups(tmp_path: Path):
         for suffix in ("-wal", "-shm"):
             Path(str(p) + suffix).unlink(missing_ok=True)
     assert len(list(tmp_path.glob("history.db.bad-*"))) == 2
+
+
+def test_locked_db_is_not_renamed(tmp_path: Path):
+    p = tmp_path / "history.db"
+    plain = sqlite3.connect(p, isolation_level=None)  # rollback-journal DB, valid but not WAL yet
+    plain.execute("CREATE TABLE t (x)")
+    plain.execute("BEGIN EXCLUSIVE")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            HistoryDB(p, timeout=0.1)
+    finally:
+        plain.execute("ROLLBACK")
+        plain.close()
+    assert p.exists()
+    assert not list(tmp_path.glob("history.db.bad-*"))
+
+
+def test_malformed_db_is_renamed(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    p = tmp_path / "history.db"
+    with HistoryDB(p) as d:
+        for i in range(50):
+            d.add(HistoryRecord(prompt=f"row {i}" * 20))
+    for suffix in ("-wal", "-shm"):
+        Path(str(p) + suffix).unlink(missing_ok=True)
+    data = bytearray(p.read_bytes())
+    data[4096:8192] = b"\xff" * 4096  # destroy page 2 but keep a valid header
+    p.write_bytes(bytes(data))
+    with caplog.at_level("WARNING"), HistoryDB(p) as d:
+        assert d.count() == 0
+    assert len(list(tmp_path.glob("history.db.bad-*"))) == 1
+    assert str(tmp_path) not in caplog.text
+
+
+def test_rename_failure_does_not_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    p = tmp_path / "history.db"
+    content = b"this is definitely not a sqlite database" * 50
+    p.write_bytes(content)
+
+    def boom(self: Path, target: object) -> None:
+        raise PermissionError("locked by another process")
+
+    monkeypatch.setattr(Path, "replace", boom)
+    with pytest.raises(OSError):
+        HistoryDB(p)
+    assert p.read_bytes() == content

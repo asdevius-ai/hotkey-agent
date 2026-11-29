@@ -8,6 +8,8 @@ Env:
   FAKE_WMCP_SERVER_REQ   "1": before answering a call, send ping + roots/list requests to the client and
                          put their replies into the result ("client_replies")
   FAKE_WMCP_LOG          append every received message (one JSON per line) to this file
+  FAKE_WMCP_HUGE_TOOL    answer this tool with a result line of FAKE_WMCP_HUGE_BYTES (default 70 MB)
+  FAKE_WMCP_STDERR       write this text (one line) to stderr at start
 """
 
 from __future__ import annotations
@@ -71,6 +73,9 @@ def ask_client(next_id: list[int]) -> dict:
 
 def main() -> int:
     next_id = [0]
+    if os.environ.get("FAKE_WMCP_STDERR"):
+        sys.stderr.write(os.environ["FAKE_WMCP_STDERR"] + "\n")
+        sys.stderr.flush()
     while True:
         msg = read()
         if msg is None:
@@ -93,6 +98,11 @@ def main() -> int:
                 os._exit(5)
             if name == os.environ.get("FAKE_WMCP_ERROR_TOOL"):
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "fake failure"}})
+                continue
+            if name == os.environ.get("FAKE_WMCP_HUGE_TOOL"):
+                size = int(os.environ.get("FAKE_WMCP_HUGE_BYTES", str(70 * 1024 * 1024)))
+                send({"jsonrpc": "2.0", "id": rid, "result": {
+                    "content": [{"type": "text", "text": "x" * size}], "isError": False}})
                 continue
             body: dict = {"tool": name, "args": params.get("arguments"), "pid": os.getpid()}
             if os.environ.get("FAKE_WMCP_SERVER_REQ") == "1":

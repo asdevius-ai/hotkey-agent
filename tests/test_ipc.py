@@ -141,6 +141,29 @@ def test_stop_unblocks_and_refuses_new_connections() -> None:
     srv.stop()  # idempotent
 
 
+def test_reply_timeout_is_typed(server) -> None:
+    srv = server(lambda msg: (time.sleep(2), {"late": True})[1])
+    with pytest.raises(ipc.IpcTimeout):
+        ipc_request(srv.address, srv.authkey_hex, {"op": "x"}, 0.3)
+    with pytest.raises(ipc.IpcTimeout):
+        ipc_request(srv.address, srv.authkey_hex, {"op": "x"}, 0)  # no time left: nothing is sent
+
+
+def test_cancel_event_wakes_wait_early(server) -> None:
+    release = threading.Event()
+    srv = server(lambda msg: (release.wait(5), {"allow": True})[1])
+    cancel = threading.Event()
+    threading.Timer(0.3, cancel.set).start()
+    t0 = time.monotonic()
+    with pytest.raises(ipc.IpcCancelled):
+        ipc_request(srv.address, srv.authkey_hex, {"op": "gate"}, 10, cancel=cancel)
+    assert time.monotonic() - t0 < 1.5
+    with pytest.raises(ipc.IpcCancelled):  # already cancelled: no request at all
+        ipc_request(srv.address, srv.authkey_hex, {"op": "gate"}, 10, cancel=cancel)
+    release.set()
+    assert ipc_request(srv.address, srv.authkey_hex, {"op": "x"}, 3, cancel=threading.Event()) == {"allow": True}
+
+
 def test_op_timeouts() -> None:
     assert ipc.op_timeout("gate") == ipc.GATE_TIMEOUT + ipc.REPLY_GRACE
     assert ipc.op_timeout("confirm") == ipc.CONFIRM_TIMEOUT + ipc.REPLY_GRACE

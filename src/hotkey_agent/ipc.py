@@ -14,6 +14,8 @@ Verified against CPython 3.12 `multiprocessing/connection.py`:
   connections.
 * `Client()` has no timeout (`PipeClient` retries a busy pipe for 20 s, the challenge has no timeout),
   so `ipc_request` connects on a helper thread and gives up after `CONNECT_TIMEOUT`.
+* `ipc_request(..., cancel=event)` waits for the reply in short `poll()` slices and gives up as soon as
+  the event is set (`IpcCancelled`); the server side keeps waiting and its late reply goes nowhere.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable
 from multiprocessing.connection import Client, Connection, Listener, answer_challenge, deliver_challenge
 from typing import Any
@@ -49,6 +52,18 @@ MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 
 class IpcError(Exception):
     """Any IPC failure on the client side (connect, auth, timeout, bad reply). Callers fail closed."""
+
+
+class IpcTimeout(IpcError):
+    """No reply within the request timeout."""
+
+
+class IpcCancelled(IpcError):
+    """The caller's cancel event was set while waiting for the reply."""
+
+
+# How often a cancellable wait re-checks its cancel event.
+CANCEL_POLL_S = 0.1
 
 
 def op_timeout(op: str) -> float:
@@ -203,20 +218,37 @@ def _connect(address: str, authkey: bytes | None, timeout: float) -> Connection:
     return box["conn"]
 
 
-def ipc_request(address: str, authkey_hex: str, msg: dict, timeout: float) -> dict:
-    """Send one request, wait up to `timeout` s for the reply. Raises IpcError on any failure."""
+def _wait_reply(conn: Connection, deadline: float, cancel: threading.Event | None) -> None:
+    while True:
+        if cancel is not None and cancel.is_set():
+            raise IpcCancelled("cancelled")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise IpcTimeout("reply timeout")
+        if conn.poll(min(left, CANCEL_POLL_S) if cancel is not None else left):
+            return
+
+
+def ipc_request(address: str, authkey_hex: str, msg: dict, timeout: float,
+                cancel: threading.Event | None = None) -> dict:
+    """Send one request, wait up to `timeout` s for the reply. Raises IpcError on any failure
+    (`IpcTimeout` when no reply came in time, `IpcCancelled` when `cancel` was set meanwhile)."""
     if not address or not authkey_hex:
         raise IpcError("IPC not configured")
     try:
         key = bytes.fromhex(authkey_hex)
     except ValueError as e:
         raise IpcError("bad IPC key") from e
-    conn = _connect(address, key, CONNECT_TIMEOUT)
+    if timeout <= 0:
+        raise IpcTimeout("no time left")
+    if cancel is not None and cancel.is_set():
+        raise IpcCancelled("cancelled")
+    deadline = time.monotonic() + timeout
+    conn = _connect(address, key, min(CONNECT_TIMEOUT, timeout))
     try:
         try:
             conn.send_bytes(_encode(msg))
-            if not conn.poll(timeout):
-                raise IpcError("reply timeout")
+            _wait_reply(conn, deadline, cancel)
             reply = _decode(conn.recv_bytes(MAX_MESSAGE_BYTES))
             if "error" in reply:
                 raise IpcError("server error")

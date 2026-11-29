@@ -172,6 +172,22 @@ def test_child_env_strips_api_keys():
     assert env == {"PATH": "p", "MCP_TIMEOUT": "180000", "MCP_TOOL_TIMEOUT": "900000"}
 
 
+def test_child_env_strips_all_anthropic_and_test_overrides():
+    base = {"ANTHROPIC_BASE_URL": "http://x", "Anthropic_Model": "m", "ANTHROPIC_CUSTOM_HEADERS": "h",
+            "CLAUDE_CODE_USE_FOUNDRY": "1", "claude_code_use_anything": "1", "HK_TEST_MODE": "1",
+            "HK_TEST_CLIPBOARD_EXCLUDED": "1", "hk_proxy_command": "[]", "HK_UPSTREAM_COMMAND": "[]",
+            "mcp_tool_timeout": "1", "CLAUDE_CONFIG_DIR": "kept", "HOME": "h"}
+    env = cs.child_env(base)
+    assert env == {"CLAUDE_CONFIG_DIR": "kept", "HOME": "h", "MCP_TIMEOUT": "180000",
+                   "MCP_TOOL_TIMEOUT": "900000"}
+
+
+def test_error_class_never_returns_message_text():
+    assert cs.error_class("Error: connect ECONNREFUSED secret-host") is None
+    assert cs.error_class("TypeError: cannot read 'D:\\data\\token'") == "TypeError"
+    assert cs.error_class("plain text") is None
+
+
 def test_describe_tool_call():
     assert cs.describe_tool_call("mcp__hk__App", {"mode": "launch", "name": "Блокнот"}) == \
         t("step.app_launch", name="Блокнот")
@@ -221,14 +237,15 @@ def test_resolve_claude_command(tmp_path, monkeypatch, caplog):
 def test_proxy_command(monkeypatch):
     monkeypatch.delenv("HK_PROXY_COMMAND", raising=False)
     assert cs.proxy_command() == [sys.executable, "-m", "hotkey_agent.mcp_proxy"]
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    cmd = cs.proxy_command()
-    assert len(cmd) == 1 and Path(cmd[0]).name == "hk-mcp-proxy.exe"
-    assert Path(cmd[0]).parent == Path(sys.executable).resolve().parent
     monkeypatch.setenv("HK_PROXY_COMMAND", json.dumps(["a", "b"]))
     assert cs.proxy_command() == ["a", "b"]
     monkeypatch.setenv("HK_PROXY_COMMAND", "not json")
-    assert len(cs.proxy_command()) == 1  # invalid override ignored
+    assert cs.proxy_command() == [sys.executable, "-m", "hotkey_agent.mcp_proxy"]  # invalid: ignored
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("HK_PROXY_COMMAND", json.dumps(["a", "b"]))
+    cmd = cs.proxy_command()  # the frozen build ignores the test override
+    assert len(cmd) == 1 and Path(cmd[0]).name == "hk-mcp-proxy.exe"
+    assert Path(cmd[0]).parent == Path(sys.executable).resolve().parent
 
 
 def test_write_mcp_config(home):
@@ -513,6 +530,73 @@ def test_cancel_leaves_user_program_running(make_mgr, monkeypatch):
     finally:
         with contextlib.suppress(psutil.Error):
             psutil.Process(user_pid).kill()
+
+
+ORPHAN_PARENT = """\
+import subprocess, sys, time
+code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+subprocess.Popen([sys.executable, "-c", code, sys.argv[1]], creationflags=0x08000000,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(1.5)
+sys.exit(7)
+"""
+
+
+def test_crash_cleanup_kills_orphaned_infra_grandchild(home, monkeypatch):
+    # claude exits unexpectedly and leaves a sleeping python grandchild (infrastructure). Its PID can no
+    # longer be found from the dead claude, so cleanup must use the snapshot taken while it was alive.
+    monkeypatch.setattr(cs, "INFRA_REFRESH_S", 0.1)
+    pid_file = home / "grandchild.pid"
+    exited: queue.Queue = queue.Queue()
+    proc = cs.ClaudeProcess("haiku", [sys.executable, "-c", ORPHAN_PARENT, str(pid_file)], dict(os.environ),
+                            home, lambda p, evs: None, lambda p, rc: exited.put(rc))
+    proc.start()
+    gpid = None
+    try:
+        deadline = time.monotonic() + TIMEOUT
+        while gpid is None and time.monotonic() < deadline:
+            with contextlib.suppress(OSError, ValueError):
+                gpid = int(pid_file.read_text())
+            time.sleep(0.05)
+        assert gpid is not None, "grandchild did not start"
+        assert exited.get(timeout=TIMEOUT) == 7
+        wait_gone([gpid])
+    finally:
+        if gpid is not None:
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(gpid).kill()
+
+
+STDERR_CHILD = "import sys; sys.stderr.write('TypeError: secret-typed-text-42\\nsecond line\\n')"
+
+
+@pytest.mark.parametrize("log_stderr", [False, True])
+def test_claude_stderr_logged_only_with_tool_call_logging(home, caplog, log_stderr):
+    exited: queue.Queue = queue.Queue()
+    proc = cs.ClaudeProcess("haiku", [sys.executable, "-c", STDERR_CHILD], dict(os.environ), home,
+                            lambda p, evs: None, lambda p, rc: exited.put(rc), log_stderr=log_stderr)
+    with caplog.at_level(logging.DEBUG, logger="hotkey_agent"):
+        proc.start()
+        exited.get(timeout=TIMEOUT)
+        deadline = time.monotonic() + TIMEOUT
+        while proc.stderr_lines < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert proc.stderr_lines == 2 and proc.stderr_last_error == "TypeError"
+    secret = [r for r in caplog.records if "secret-typed-text-42" in r.getMessage()]
+    if log_stderr:
+        assert secret and all(r.levelno == logging.DEBUG for r in secret)
+    else:
+        assert not secret
+
+
+def test_session_passes_log_tool_calls_to_process(make_mgr):
+    cfg = make_cfg()
+    cfg.logging.log_tool_calls = False
+    mgr, _ = make_mgr(cfg)
+    assert mgr._procs["haiku"].log_stderr is False
+    cfg2 = make_cfg()
+    mgr2, _ = make_mgr(cfg2)
+    assert mgr2._procs["haiku"].log_stderr is True
 
 
 def test_rotation_after_max_tasks(make_mgr):

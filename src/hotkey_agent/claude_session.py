@@ -8,7 +8,12 @@ called while the session lock is held, so it may call back into the manager (e.g
 Children are created with ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`` and no Job Object. Every kill
 (cancel, crash cleanup, rotation, shutdown) goes through ``procutil.kill_infra_tree``: only the agent's own
 plumbing (claude, proxy, uv, python, windows-mcp, ...) is killed, never programs the agent opened for the
-user (they are descendants of windows-mcp and may hold unsaved data).
+user (they are descendants of windows-mcp and may hold unsaved data). Because an exited process's
+children cannot be found from its PID any more, each process keeps a snapshot of its infrastructure
+descendants (taken at start, at each task begin and every ``INFRA_REFRESH_S``) for crash cleanup.
+
+The child environment never carries ``ANTHROPIC_*`` / ``CLAUDE_CODE_USE_*`` or test overrides; claude's
+stderr is logged (DEBUG) only with tool-call logging on, otherwise only counted.
 """
 
 from __future__ import annotations
@@ -63,11 +68,15 @@ from hotkey_agent.system_prompt import write_system_prompt_file
 log = logging.getLogger(__name__)
 
 MCP_CONFIG_FILE = "mcp.json"
-PROXY_COMMAND_ENV = "HK_PROXY_COMMAND"  # JSON list; overrides the proxy command (tests)
+PROXY_COMMAND_ENV = "HK_PROXY_COMMAND"  # JSON list; overrides the proxy command (tests, never when frozen)
 MCP_PREFIX = f"mcp__{tool_policy.MCP_SERVER_NAME}__"
-# The product must use the subscription login only: these would switch the CLI to API-key / cloud billing.
-STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX")
+# The product must use the subscription login only: every ANTHROPIC_* variable (API key, auth token, base
+# URL, ...) and every CLAUDE_CODE_USE_* switch (Bedrock, Vertex, ...) would change login / billing / endpoint.
+STRIPPED_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
+# Test-only overrides must never reach the agent's processes (claude -> proxy -> windows-mcp).
+STRIPPED_ENV = ("HK_TEST_MODE", "HK_TEST_CLIPBOARD_EXCLUDED", "HK_PROXY_COMMAND", "HK_UPSTREAM_COMMAND")
 CHILD_ENV = {"MCP_TIMEOUT": "180000", "MCP_TOOL_TIMEOUT": "900000"}
+INFRA_REFRESH_S = 5.0  # how often the infrastructure-children snapshot of a live claude is refreshed
 SHORT_MAX = 200
 STEP_MAX = 120
 CRASH_WINDOW_S = 60.0
@@ -132,8 +141,10 @@ def resolve_claude_command(cfg: Config) -> list[str]:
 
 def proxy_command() -> list[str]:
     """How claude starts our MCP proxy: frozen -> ``hk-mcp-proxy.exe`` next to the GUI exe, source ->
-    ``[python, -m, hotkey_agent.mcp_proxy]``. Env ``HK_PROXY_COMMAND`` (JSON list) overrides (tests)."""
-    override = os.environ.get(PROXY_COMMAND_ENV)
+    ``[python, -m, hotkey_agent.mcp_proxy]``. Env ``HK_PROXY_COMMAND`` (JSON list) overrides (tests;
+    ignored in the frozen build)."""
+    frozen = getattr(sys, "frozen", False)
+    override = None if frozen else os.environ.get(PROXY_COMMAND_ENV)
     if override:
         try:
             cmd = json.loads(override)
@@ -142,7 +153,7 @@ def proxy_command() -> list[str]:
         if isinstance(cmd, list) and cmd and all(isinstance(x, str) and x for x in cmd):
             return cmd
         log.warning("ignoring invalid %s", PROXY_COMMAND_ENV)
-    if getattr(sys, "frozen", False):
+    if frozen:
         return [str(Path(sys.executable).resolve().parent / "hk-mcp-proxy.exe")]
     return [sys.executable, "-m", "hotkey_agent.mcp_proxy"]
 
@@ -216,14 +227,32 @@ def build_argv(cfg: Config, model: str, mcp_config_path: Path, system_prompt_pat
 
 
 def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for a claude child: inherited, minus API-key / cloud switches, plus MCP timeouts."""
+    """Environment for a claude child: inherited, minus every ``ANTHROPIC_*`` / ``CLAUDE_CODE_USE_*``
+    variable and the test overrides, plus (only) our MCP timeouts. Names compare case-insensitively."""
     env = dict(os.environ if base is None else base)
     stripped = {k.upper() for k in STRIPPED_ENV}
     for key in list(env):
-        if key.upper() in stripped:
+        upper = key.upper()
+        if upper in stripped or upper.startswith(STRIPPED_ENV_PREFIXES) or upper in CHILD_ENV:
             del env[key]
     env.update(CHILD_ENV)
     return env
+
+
+_ERROR_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception))\b")
+
+
+def error_class(line: str) -> str | None:
+    """Last error class name mentioned in a stderr line (never the message text), or None."""
+    found = _ERROR_CLASS_RE.findall(line)
+    return found[-1][:80] if found else None
+
+
+def _is_running(p: psutil.Process) -> bool:
+    try:
+        return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
 
 
 def short_tool_name(name: str) -> str:
@@ -303,7 +332,7 @@ class ClaudeProcess:
 
     def __init__(self, model: str, argv: list[str], env: dict[str, str], cwd: Path,
                  on_events: Callable[[ClaudeProcess, list[Event]], None],
-                 on_exit: Callable[[ClaudeProcess, int | None], None]) -> None:
+                 on_exit: Callable[[ClaudeProcess, int | None], None], *, log_stderr: bool = False) -> None:
         self.model = model
         self._argv = argv
         self._env = env
@@ -313,6 +342,16 @@ class ClaudeProcess:
         self._write_lock = threading.Lock()
         self.popen: subprocess.Popen | None = None
         self.pid = 0
+        # stderr may contain prompt / tool text: logged (DEBUG) only with tool-call logging on.
+        self.log_stderr = log_stderr
+        self.stderr_lines = 0
+        self.stderr_last_error: str | None = None  # exception class name only
+        # Infrastructure descendants seen while claude was alive (pid -> Process). After claude exits its
+        # children can no longer be found from its PID (psutil raises NoSuchProcess for an exited
+        # process even while our Popen handle is open), so crash cleanup works from this snapshot.
+        self._infra: dict[int, psutil.Process] = {}
+        self._infra_lock = threading.Lock()
+        self._exited = threading.Event()
         # Session-owned state (guarded by the SessionManager lock).
         self.tasks = 0  # tasks submitted to this process
         self.cost_baseline = 0.0  # last cumulative total_cost_usd seen
@@ -324,8 +363,45 @@ class ClaudeProcess:
         self.popen = _popen(self._argv, self._env, self._cwd)
         self.pid = self.popen.pid
         log.info("claude[%s] started pid=%d", self.model, self.pid)
+        self.refresh_infra()
         threading.Thread(target=self._read_stdout, name=f"claude-{self.model}-out", daemon=True).start()
         threading.Thread(target=self._read_stderr, name=f"claude-{self.model}-err", daemon=True).start()
+        threading.Thread(target=self._watch_infra, name=f"claude-{self.model}-infra", daemon=True).start()
+
+    # ---- infrastructure snapshot (crash cleanup) -----------------------------------------------
+
+    def refresh_infra(self) -> None:
+        """Add the current infrastructure descendants to the snapshot; forget the ones that ended."""
+        if self._exited.is_set() or not self.pid:
+            return
+        try:
+            found = procutil.infra_tree(self.pid)[1:]
+        except Exception:  # psutil hiccup: keep the old snapshot
+            return
+        with self._infra_lock:
+            for p in found:
+                self._infra.setdefault(p.pid, p)
+            for pid, p in list(self._infra.items()):
+                if not _is_running(p):
+                    del self._infra[pid]
+
+    def _watch_infra(self) -> None:
+        while not self._exited.wait(INFRA_REFRESH_S):
+            self.refresh_infra()
+
+    def _infra_snapshot(self) -> list[psutil.Process]:
+        with self._infra_lock:
+            return list(self._infra.values())
+
+    def _kill_snapshot(self, procs: list[psutil.Process], timeout: float) -> None:
+        """Kill leftovers of the snapshot and their infrastructure descendants (never user programs).
+
+        `psutil.Process` objects detect PID reuse (create time), so a recycled PID is never touched."""
+        alive = [p for p in procs if _is_running(p)]
+        for p in alive:
+            procutil.kill_infra_tree(p.pid, timeout=0)
+        with contextlib.suppress(Exception):
+            psutil.wait_procs(alive, timeout=timeout)
 
     def send(self, text: str) -> None:
         assert self.popen is not None and self.popen.stdin is not None
@@ -360,8 +436,10 @@ class ClaudeProcess:
                 self.kill()
                 rc = self.popen.poll()
             self._close_stdin()
-            # Crash cleanup, best effort: infrastructure left behind by a dead claude (never user programs).
-            procutil.kill_infra_tree(self.pid, timeout=1.0)
+            self._exited.set()
+            # Crash cleanup: claude is gone, so its children cannot be found from its PID any more. Kill
+            # what is left of the infrastructure snapshot taken while it was alive (never user programs).
+            self._kill_snapshot(self._infra_snapshot(), timeout=1.0)
             try:
                 self._on_exit(self, rc)
             except Exception:
@@ -378,18 +456,19 @@ class ClaudeProcess:
     def _read_stderr(self) -> None:
         assert self.popen is not None and self.popen.stderr is not None
         err = self.popen.stderr
-        count = 0
         try:
             for raw in iter(err.readline, b""):
-                count += 1
-                if count <= STDERR_MAX_LINES:
-                    line = raw.decode("utf-8", "replace").rstrip()
-                    if len(line) > STDERR_LINE_MAX:
-                        line = line[:STDERR_LINE_MAX] + "..."
-                    if line:
-                        log.info("claude[%s] stderr: %s", self.model, line)
-                elif count == STDERR_MAX_LINES + 1:
-                    log.info("claude[%s] stderr: further lines not logged", self.model)
+                count = self.stderr_lines + 1
+                line = raw.decode("utf-8", "replace").rstrip()
+                cls = error_class(line)
+                if self.log_stderr and count <= STDERR_MAX_LINES and line:
+                    shown = line if len(line) <= STDERR_LINE_MAX else line[:STDERR_LINE_MAX] + "..."
+                    log.debug("claude[%s] stderr: %s", self.model, shown)
+                elif self.log_stderr and count == STDERR_MAX_LINES + 1:
+                    log.debug("claude[%s] stderr: further lines not logged", self.model)
+                if cls:
+                    self.stderr_last_error = cls
+                self.stderr_lines = count
         except (OSError, ValueError):
             pass
         finally:
@@ -400,12 +479,6 @@ class ClaudeProcess:
         if self.popen is not None and self.popen.stdin is not None:
             with self._write_lock, contextlib.suppress(OSError, ValueError):
                 self.popen.stdin.close()
-
-    def _snapshot_infra(self) -> list[psutil.Process]:
-        try:
-            return procutil.infra_tree(self.pid)[1:]
-        except psutil.Error:
-            return []
 
     def kill(self) -> None:
         """Kill this process and its infrastructure descendants now (user programs are left alone)."""
@@ -422,16 +495,13 @@ class ClaudeProcess:
         """Graceful: close stdin, wait up to ``grace`` seconds, then kill whatever is left of the tree."""
         if self.popen is None:
             return
-        infra = self._snapshot_infra()  # taken first: once claude exits its children cannot be found
+        self.refresh_infra()  # first: once claude exits its children cannot be found from its PID
+        infra = self._infra_snapshot()
         self._close_stdin()
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.popen.wait(timeout=grace)
-        procutil.kill_infra_tree(self.pid)
-        for p in reversed(infra):  # leftovers of the snapshot (all infrastructure by construction)
-            with contextlib.suppress(psutil.Error):
-                p.kill()
-        with contextlib.suppress(Exception):
-            psutil.wait_procs(infra, timeout=3)
+        procutil.kill_infra_tree(self.pid)  # still alive after the grace period
+        self._kill_snapshot(infra, timeout=3)  # leftovers (all infrastructure by construction)
         with contextlib.suppress(OSError):
             self.popen.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -525,6 +595,7 @@ class SessionManager:
             proc.tasks += 1
             proc.last_used = time.monotonic()
             self._post(TaskStep(task_id, t("step.thinking")))
+        proc.refresh_infra()  # task begin: the MCP proxy / windows-mcp tree is up by now
         try:
             proc.send(prompt)
         except (OSError, ValueError):
@@ -621,8 +692,9 @@ class SessionManager:
         try:
             argv = [*resolve_claude_command(self._cfg),
                     *build_argv(self._cfg, model, self._mcp_path, self._prompt_path)]
+            log_stderr = bool(self._cfg.logging.enabled and self._cfg.logging.log_tool_calls)
             proc = ClaudeProcess(model, argv, child_env(), paths.workspace_dir(), self._on_events,
-                                 self._on_exit)
+                                 self._on_exit, log_stderr=log_stderr)
             proc.start()
         except FileNotFoundError:
             log.warning("claude command not found")
@@ -771,7 +843,8 @@ class SessionManager:
                 return
             model = proc.model
             del self._procs[model]
-            log.warning("claude[%s] pid=%d exited unexpectedly (code %s)", model, proc.pid, rc)
+            log.warning("claude[%s] pid=%d exited unexpectedly (code %s; stderr: %d lines, last error: %s)",
+                        model, proc.pid, rc, proc.stderr_lines, proc.stderr_last_error or "-")
             task = self._task if self._task is not None and self._task.proc is proc else None
             if task is not None and not task.cancelled:
                 self._task = None

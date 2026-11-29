@@ -3,8 +3,10 @@
 No Job Object and no whole-tree kill (ARCHITECTURE.md §1): programs the agent opens for the user are
 descendants of windows-mcp and must survive. The upstream is stopped only with
 `procutil.kill_infra_tree(pid)`, which kills uv/python/windows-mcp/powershell/conhost and never descends
-into other programs. If the proxy itself dies without stdin EOF, the GUI-side `kill_infra_tree` of the
-claude process reaches the upstream through the same infrastructure chain.
+into other programs. If the proxy itself dies without stdin EOF, the GUI-side cleanup of the claude process
+(kill_infra_tree while claude lives, else its infrastructure snapshot) reaches the upstream.
+Upstream stderr is dropped unless tool-call logging is on (then DEBUG); only a line counter and the last
+exception class name are kept for the exit log line.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -31,6 +34,17 @@ MAX_LINE_BYTES = 64 * 1024 * 1024
 
 class UpstreamError(Exception):
     """The upstream process is not running, died, or did not answer in time."""
+
+
+# The MCP Python SDK serializes responses as {"jsonrpc":"2.0","id":N,"result":...} (field order).
+_HEAD_ID_RE = re.compile(rb'\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?"id"\s*:\s*(\d+)\s*[,}]')
+_ERROR_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt))\b")
+
+
+def error_class(line: str) -> str | None:
+    """Last exception class name mentioned in a stderr line (no message text), or None."""
+    found = _ERROR_CLASS_RE.findall(line)
+    return found[-1][:80] if found else None
 
 
 # ---- the upstream process ----------------------------------------------------------------------
@@ -54,9 +68,13 @@ class Upstream:
 
     def __init__(self, argv: list[str], env: dict[str, str],
                  on_request: Callable[[dict], None], on_notification: Callable[[dict], None],
-                 on_exit: Callable[[Upstream], None]) -> None:
+                 on_exit: Callable[[Upstream], None], *, log_stderr: bool = False) -> None:
         self.argv = list(argv)
         self.env = dict(env)
+        # stderr may echo typed text / screen content: logged (DEBUG) only when tool-call logging is on.
+        self.log_stderr = log_stderr
+        self.stderr_lines = 0
+        self.stderr_last_error: str | None = None  # exception class name only, never the message
         self._on_request = on_request
         self._on_notification = on_notification
         self._on_exit = on_exit
@@ -65,6 +83,7 @@ class Upstream:
         self._lock = threading.Lock()
         self._pending: dict[int, _Slot] = {}
         self._next_id = 0
+        self._infra: dict[int, Any] = {}  # pid -> psutil.Process seen while the root was alive
         self._dead = False
         self._closing = False
         self.initialized = False
@@ -110,6 +129,8 @@ class Upstream:
         """Send a request; returns the whole response message (`result` or `error`).
 
         `on_id(upstream_id)` is called before sending (used to map client cancellations)."""
+        if method == "tools/call":
+            self.refresh_infra()
         slot = _Slot()
         with self._lock:
             if self._dead:
@@ -153,9 +174,13 @@ class Upstream:
         out = self.proc.stdout
         try:
             while True:
-                line = out.readline(MAX_LINE_BYTES)
+                limit = MAX_LINE_BYTES
+                line = out.readline(limit)
                 if not line:
                     break
+                if len(line) >= limit and not line.endswith(b"\n"):
+                    self._oversized(line, out, limit)
+                    continue
                 line = line.strip()
                 if not line:
                     continue
@@ -170,6 +195,25 @@ class Upstream:
             log.warning("upstream stdout failed (%s)", type(e).__name__)
         finally:
             self._mark_dead()
+
+    def _oversized(self, head: bytes, out: Any, limit: int) -> None:
+        """A line longer than `limit`: skip the rest of it and fail its request at once (isError)."""
+        while True:
+            chunk = out.readline(limit)
+            if not chunk or chunk.endswith(b"\n"):
+                break
+        m = _HEAD_ID_RE.match(head[:256])
+        rid = int(m.group(1)) if m else None
+        with self._lock:
+            if rid is not None and rid in self._pending:
+                slots = [self._pending[rid]]
+            else:  # cannot tell which request it answers: fail all of them (fail closed)
+                slots = list(self._pending.values())
+        log.warning("upstream message over %d MB dropped; %d request(s) failed", limit // (1024 * 1024),
+                    len(slots))
+        for slot in slots:
+            slot.response = {"error": {"code": -32000, "message": "response too large"}}
+            slot.event.set()
 
     def _dispatch(self, msg: dict) -> None:
         if "method" in msg:
@@ -197,10 +241,13 @@ class Upstream:
         with contextlib.suppress(OSError, ValueError):
             for raw in err:
                 text = raw.decode("utf-8", "replace").rstrip()
-                if text:
-                    if len(text) > STDERR_LINE_MAX:
-                        text = text[:STDERR_LINE_MAX] + "..."
-                    ulog.info("%s", text)
+                if text and self.log_stderr:
+                    shown = text if len(text) <= STDERR_LINE_MAX else text[:STDERR_LINE_MAX] + "..."
+                    ulog.debug("%s", shown)
+                cls = error_class(text)
+                if cls:
+                    self.stderr_last_error = cls
+                self.stderr_lines += 1
 
     def _mark_dead(self) -> None:
         """Called once by the stdout reader at EOF."""
@@ -217,7 +264,8 @@ class Upstream:
         if self._closing:
             log.info("upstream exited code=%s", code)
             return
-        log.warning("upstream exited unexpectedly code=%s", code)
+        log.warning("upstream exited unexpectedly code=%s (stderr: %d lines, last error: %s)", code,
+                    self.stderr_lines, self.stderr_last_error or "-")
         self._kill_now()  # stdout closed: whatever is left of the tree must not linger
         try:
             self._on_exit(self)
@@ -226,16 +274,39 @@ class Upstream:
 
     # ---- shutdown ------------------------------------------------------------------------------
 
+    def refresh_infra(self) -> None:
+        """Remember the infrastructure descendants seen now (called before each request).
+
+        Once the root (uvx) has exited its children cannot be found from its PID (psutil raises
+        NoSuchProcess for an exited process even while our Popen handle is open), so cleanup after an
+        unexpected exit works from this snapshot."""
+        pid = self.pid
+        if pid is None or self._dead:
+            return
+        try:
+            found = procutil.infra_tree(pid)[1:]
+        except Exception:
+            return
+        with self._lock:
+            for p in found:
+                self._infra.setdefault(p.pid, p)
+
     def _kill_now(self) -> None:
         """Kill the upstream and its infrastructure descendants only (never user programs)."""
         if self.proc is None:
             return
-        # Also after the root exited: infra descendants (windows-mcp's python) may still run. The PID
-        # cannot have been reused because our Popen object still holds the process handle.
         try:
-            procutil.kill_infra_tree(self.proc.pid)
+            procutil.kill_infra_tree(self.proc.pid)  # finds the children only while the root is alive
         except Exception as e:
             log.warning("kill_infra_tree failed (%s)", type(e).__name__)
+        with self._lock:
+            snapshot = list(self._infra.values())
+        for p in snapshot:  # psutil.Process detects PID reuse (create time); all infra by construction
+            try:
+                if p.is_running():
+                    procutil.kill_infra_tree(p.pid, timeout=0.5)
+            except Exception as e:
+                log.debug("snapshot kill failed (%s)", type(e).__name__)
         if self.proc.poll() is None:
             with contextlib.suppress(Exception):
                 self.proc.kill()

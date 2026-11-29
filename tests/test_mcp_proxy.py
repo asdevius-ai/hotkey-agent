@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -21,6 +22,8 @@ from hotkey_agent.events import TaskConfirm, TaskQuestion
 from hotkey_agent.i18n import t
 from hotkey_agent.ipc import IpcServer
 from hotkey_agent.mcp_proxy import proxy as px
+from hotkey_agent.mcp_proxy import shell_guard
+from hotkey_agent.mcp_proxy import upstream as upstream_mod
 from hotkey_agent.mcp_proxy.upstream import upstream_env
 from hotkey_agent.pause import PauseController
 
@@ -474,3 +477,337 @@ def test_end_to_end_with_fake_claude(app: App, tmp_path) -> None:
     assert snap["args"] == {"use_vision": False}
     assert not any(r.get("is_error") for r in results)
     assert events[-1]["type"] == "result" and events[-1]["is_error"] is False
+
+
+def test_unhashable_request_ids_do_not_kill_the_proxy(app: App, spawn) -> None:
+    rpc = spawn(app)
+    rpc.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": [1, 2]}})
+    rpc.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": {"a": 1}}})
+    rpc.send({"jsonrpc": "2.0", "id": [1], "method": "tools/call", "params": {"name": "Snapshot"}})
+    assert rpc.request("ping")["result"] == {}
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and None not in rpc.responses:
+        time.sleep(0.02)
+    assert rpc.responses[None]["error"]["code"] == -32600
+    assert echo(rpc.call("Snapshot", {}))["tool"] == "Snapshot"
+
+
+# ---- in-process proxy (budget, cancellation, shell guard, upstream robustness) -----------------------
+
+
+class Sink:
+    """Binary stdout stand-in that collects the proxy's JSON-RPC output."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.msgs: list[dict] = []
+
+    def write(self, data: bytes) -> int:
+        with self.lock:
+            self.msgs.extend(json.loads(x) for x in data.decode("utf-8").splitlines() if x.strip())
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def response(self, rid):
+        with self.lock:
+            return next((m for m in self.msgs if m.get("id") == rid), None)
+
+
+@pytest.fixture
+def inproc(app: App, tmp_path, monkeypatch):
+    made: list[px.Proxy] = []
+
+    def make(log_stderr: bool = False, **extra: str) -> px.Proxy:
+        monkeypatch.setenv("HOTKEY_AGENT_HOME", str(tmp_path / "home"))
+        proxy = px.Proxy(Sink(), proxy_env(app, tmp_path, **extra), log_stderr=log_stderr)  # type: ignore[arg-type]
+        proxy.configure()
+        assert not proxy.degraded
+        made.append(proxy)
+        return proxy
+
+    yield make
+    for proxy in made:
+        proxy.shutdown()
+
+
+def call_params(name: str, args: dict) -> dict:
+    return {"name": name, "arguments": args}
+
+
+def _wait_until(pred, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+def _send(proxy: px.Proxy, msg: dict) -> None:
+    proxy.handle_line((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def test_budget_limits_gate_wait(app: App, inproc, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(px, "CALL_BUDGET", 3.0)
+    monkeypatch.setattr(px, "MIN_FORWARD_TIMEOUT", 1.0)
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    app.pause.on_real_input()  # paused for 30 s; the app-side gate would wait 20 s
+    t0 = time.monotonic()
+    res = proxy._tools_call("r1", call_params("Click", {}))
+    elapsed = time.monotonic() - t0
+    assert 1.5 < elapsed < 3.5
+    assert res["isError"] is True and text_of(res) == px.tr("proxy.denied.timeout")
+    assert upstream_calls(tmp_path) == []
+
+
+def test_budget_limits_confirm_wait_and_never_forwards_late(app: App, inproc, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(px, "CALL_BUDGET", 3.0)
+    monkeypatch.setattr(px, "MIN_FORWARD_TIMEOUT", 1.0)
+    app.ctl.begin_task("t1")
+    app.confirm_answer = None  # the user does not answer; the app would wait 5 s
+    proxy = inproc()
+    t0 = time.monotonic()
+    res = proxy._tools_call("r1", call_params("PowerShell", {"command": "Remove-Item C:\\temp\\x.txt"}))
+    assert time.monotonic() - t0 < 3.5
+    assert res["isError"] is True and text_of(res) == px.tr("proxy.denied.timeout")
+    assert len(app.confirms) == 1
+    app.ctl.answer_confirm(app.confirms[0].call_id, True)  # a late "Так" must not run anything
+    time.sleep(0.3)
+    assert upstream_calls(tmp_path) == []
+
+
+def test_budget_exhausted_before_forward_denies(app: App, inproc, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(px, "CALL_BUDGET", 2.0)
+    monkeypatch.setattr(px, "MIN_FORWARD_TIMEOUT", 1.0)
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+
+    def slow_gate(*a, **k) -> str:
+        time.sleep(1.3)  # an allowed gate that came back late
+        return ""
+
+    monkeypatch.setattr(proxy, "_gate", slow_gate)
+    res = proxy._tools_call("r1", call_params("Click", {}))
+    assert res["isError"] is True and text_of(res) == px.tr("proxy.denied.timeout")
+    assert upstream_calls(tmp_path) == []
+
+
+def test_forward_gets_remaining_budget_not_a_floor(app: App, inproc, monkeypatch) -> None:
+    monkeypatch.setattr(px, "CALL_BUDGET", 40.0)
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    seen: list[float] = []
+    orig = proxy._forward_call
+
+    def spy(name, params, timeout, call):
+        seen.append(timeout)
+        return orig(name, params, timeout, call)
+
+    monkeypatch.setattr(proxy, "_forward_call", spy)
+    assert echo(proxy._tools_call("r1", call_params("Click", {})))["tool"] == "Click"
+    assert seen and 30.0 <= seen[0] <= 40.0
+
+
+def test_cancelled_while_gated_is_never_forwarded(app: App, inproc, tmp_path) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    app.pause.on_real_input()
+    _send(proxy, {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call_params("Click", {})})
+    time.sleep(0.4)
+    assert proxy._calls  # waiting in the gate
+    t0 = time.monotonic()
+    _send(proxy, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+    assert _wait_until(lambda: not proxy._calls, 2.0)
+    assert time.monotonic() - t0 < 1.5  # the IPC wait woke up early
+    app.pause.resume_now()
+    time.sleep(0.4)
+    assert upstream_calls(tmp_path) == []
+    assert proxy.out.response(7) is None  # MCP: no response for a cancelled request
+
+
+def test_cancelled_while_confirming_is_never_forwarded(app: App, inproc, tmp_path) -> None:
+    app.ctl.begin_task("t1")
+    app.confirm_answer = None
+    proxy = inproc()
+    _send(proxy, {"jsonrpc": "2.0", "id": "p1", "method": "tools/call",
+                  "params": call_params("PowerShell", {"command": "Remove-Item C:\\temp\\x.txt"})})
+    assert _wait_until(lambda: len(app.confirms) == 1)
+    _send(proxy, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "p1"}})
+    assert _wait_until(lambda: not proxy._calls, 2.0)
+    app.ctl.answer_confirm(app.confirms[0].call_id, True)
+    time.sleep(0.3)
+    assert upstream_calls(tmp_path) == []
+    assert proxy.out.response("p1") is None
+
+
+def test_cancel_after_confirm_is_not_forwarded(app: App, inproc, tmp_path) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    call = px._Call()
+
+    def confirm_then_cancel(ev: TaskConfirm) -> None:
+        app.confirms.append(ev)
+        call.cancelled.set()  # claude cancels just as the user clicks "Так"
+        app.ctl.answer_confirm(ev.call_id, True)
+
+    app.ctl._on_confirm = confirm_then_cancel
+    res = proxy._tools_call("r1", call_params("PowerShell", {"command": "Remove-Item C:\\x"}), call)
+    assert res["isError"] is True
+    assert upstream_calls(tmp_path) == []
+
+
+def test_duplicate_tools_call_id_rejected(app: App, inproc) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    app.pause.on_real_input()
+    _send(proxy, {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call_params("Click", {})})
+    _send(proxy, {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call_params("Click", {})})
+    assert _wait_until(lambda: proxy.out.response(9) is not None)
+    assert proxy.out.response(9)["error"]["code"] == -32600
+    app.pause.resume_now()
+
+
+class Detector:
+    def __init__(self, result=None, exc: Exception | None = None) -> None:
+        self.result = result
+        self.exc = exc
+        self.points: list = []
+
+    def __call__(self, point):
+        self.points.append(point)
+        if self.exc is not None:
+            raise self.exc
+        return self.result
+
+
+def test_type_enter_into_shell_needs_confirm(app: App, inproc, tmp_path, monkeypatch) -> None:
+    det = Detector("cmd.exe")
+    monkeypatch.setattr(shell_guard, "target_kind", det)
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    app.confirm_answer = False
+    res = proxy._tools_call("r1", call_params("Type", {"text": "del /q *", "loc": [10, 20], "press_enter": True}))
+    assert res["isError"] is True and "не підтверджено" in text_of(res)
+    assert det.points == [(10, 20)]
+    summary = app.confirms[-1].summary
+    assert "del /q *" in summary and "cmd.exe" in summary and app.confirms[-1].tool == "Type"
+    assert upstream_calls(tmp_path) == []
+    app.confirm_answer = True
+    body = echo(proxy._tools_call("r2", call_params("Type", {"text": "dir\r\n"})))
+    assert body["args"] == {"text": "dir\r\n"}
+    assert det.points[-1] is None  # no loc -> foreground window
+    assert len(app.confirms) == 2
+
+
+def test_type_without_enter_or_not_a_shell_needs_no_confirm(app: App, inproc, monkeypatch) -> None:
+    det = Detector(None)
+    monkeypatch.setattr(shell_guard, "target_kind", det)
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    echo(proxy._tools_call("r1", call_params("Type", {"text": "привіт", "press_enter": "false"})))
+    assert det.points == []  # nothing presses Enter: the detector is not even asked
+    echo(proxy._tools_call("r2", call_params("Type", {"text": "привіт", "label": 3, "press_enter": True})))
+    assert det.points == [None]
+    assert app.confirms == []
+
+
+def test_shell_detector_failure_fails_closed(app: App, inproc, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(shell_guard, "target_kind", Detector(exc=OSError("boom")))
+    app.ctl.begin_task("t1")
+    app.confirm_answer = False
+    proxy = inproc()
+    res = proxy._tools_call("r1", call_params("Type", {"text": "x", "press_enter": True}))
+    assert res["isError"] is True and len(app.confirms) == 1
+    res = proxy._tools_call("r2", call_params("Type", {"text": "x\n", "loc": "not a point"}))
+    assert res["isError"] is True and len(app.confirms) == 2
+    assert upstream_calls(tmp_path) == []
+
+
+def test_multiedit_into_run_dialog_needs_confirm(app: App, inproc, tmp_path, monkeypatch) -> None:
+    det = Detector("Run")
+    monkeypatch.setattr(shell_guard, "target_kind", det)
+    app.ctl.begin_task("t1")
+    app.confirm_answer = False
+    proxy = inproc()
+    res = proxy._tools_call("r1", call_params("MultiEdit", {"locs": [[1, 2, "a"], [3, 4, "cmd /c x\n"]]}))
+    assert res["isError"] is True and det.points == [(3, 4)]
+    assert "cmd /c x" in app.confirms[-1].summary
+    echo(proxy._tools_call("r2", call_params("MultiEdit", {"locs": [[1, 2, "no newline"]]})))
+    assert len(app.confirms) == 1 and len(upstream_calls(tmp_path)) == 1
+
+
+def test_oversized_upstream_line_fails_call_at_once(app: App, inproc, monkeypatch) -> None:
+    monkeypatch.setattr(upstream_mod, "MAX_LINE_BYTES", 4096)
+    app.ctl.begin_task("t1")
+    proxy = inproc(FAKE_WMCP_HUGE_TOOL="Process", FAKE_WMCP_HUGE_BYTES="50000")
+    t0 = time.monotonic()
+    res = proxy._tools_call("r1", call_params("Process", {"mode": "list"}))
+    assert time.monotonic() - t0 < 5
+    assert res["isError"] is True and "too large" in text_of(res)
+    assert echo(proxy._tools_call("r2", call_params("Snapshot", {})))["tool"] == "Snapshot"  # resynced
+
+
+@pytest.mark.parametrize("log_stderr", [False, True])
+def test_upstream_stderr_privacy(app: App, inproc, caplog, log_stderr: bool) -> None:
+    with caplog.at_level(logging.DEBUG, logger="hotkey_agent"):
+        proxy = inproc(log_stderr=log_stderr, FAKE_WMCP_STDERR="ValueError: secret-screen-text-77")
+        up = proxy.ensure_upstream()
+        assert _wait_until(lambda: up.stderr_lines >= 1)
+    assert up.stderr_last_error == "ValueError"
+    secret = [r for r in caplog.records if "secret-screen-text-77" in r.getMessage()]
+    if log_stderr:
+        assert secret and all(r.levelno == logging.DEBUG for r in secret)
+    else:
+        assert not secret
+
+
+def test_frozen_ignores_test_overrides(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert px.Proxy(Sink(), proxy_env(None, tmp_path)).test_mode is False  # type: ignore[arg-type]
+    monkeypatch.setattr(sys, "frozen", False)
+    assert px.Proxy(Sink(), proxy_env(None, tmp_path)).test_mode is True  # type: ignore[arg-type]
+
+
+def test_id_key() -> None:
+    assert px.id_key("a") == ("s", "a") and px.id_key(1) == ("n", 1)
+    assert px.id_key(1) != px.id_key("1")
+    for bad in (None, True, [1], {"a": 1}):
+        assert px.id_key(bad) is None
+
+
+# ---- shell_guard pure helpers ---------------------------------------------------------------------------
+
+
+def test_shell_guard_enter_targets() -> None:
+    sg = shell_guard
+    assert sg.enter_targets("Type", {"text": "abc"}) is None
+    assert sg.enter_targets("Type", {"text": "abc", "press_enter": "False"}) is None
+    assert sg.enter_targets("Type", {"text": "abc", "press_enter": "yes"}) == [None]
+    assert sg.enter_targets("Type", {"text": "a\nb", "loc": "[5, 6]"}) == [(5, 6)]
+    assert sg.enter_targets("Type", {"text": "a\rb", "loc": [5, 6]}) == [(5, 6)]
+    assert sg.enter_targets("MultiEdit", {"labels": [[3, "x\n"]], "locs": "[[1, 2, \"y\"]]"}) == [None]
+    assert sg.enter_targets("Click", {"loc": [1, 2]}) is None
+    with pytest.raises(sg.GuardError):
+        sg.enter_targets("Type", {"text": "\n", "loc": [1]})
+    assert sg.shell_target("Type", {"text": "\n", "loc": {"x": 1}}) == "?"  # fail closed
+
+
+def test_shell_guard_classify() -> None:
+    sg = shell_guard
+    for proc in ("cmd.exe", "PowerShell.exe", "pwsh.exe", "WindowsTerminal.exe", "OpenConsole.exe", "conhost.exe",
+                 "wt.exe", "bash.exe", "wsl.exe", "mintty.exe", "alacritty.exe", "wezterm-gui.exe"):
+        assert sg.classify(proc, "Whatever", "") == proc.lower()
+    assert sg.classify("app.exe", "ConsoleWindowClass", "")
+    for title in ("Run", "Виконати", "Запуск програми"):
+        assert sg.classify("explorer.exe", "#32770", title) == "Run"
+    assert sg.classify("explorer.exe", "#32770", "Властивості") is None
+    assert sg.classify("notepad.exe", "#32770", "Run") is None
+    assert sg.classify("notepad.exe", "Notepad", "Run") is None
+
+
+def test_shell_guard_typed_text() -> None:
+    assert shell_guard.typed_text("Type", {"text": "dir"}) == "dir"
+    assert shell_guard.typed_text("MultiEdit", {"locs": [[1, 2, "a"]], "labels": [[3, "b"]]}) == "a\nb"

@@ -8,12 +8,26 @@ Nothing but protocol messages is ever written to stdout (`sys.stdout` is pointed
   3. destructive -> IPC `confirm`, then `gate` again (a pause/cancel may have started meanwhile)
   4. strip STRIP_ARGS, Snapshot `use_vision=false` unless vision; Clipboard read of an excluded
      clipboard -> "hidden" result without forwarding
-  5. forward to upstream                       6. IPC `tool_done` (fire and forget, own thread)
+  5. input tools take the desktop lock; Type / MultiEdit that press Enter in a shell / terminal / the
+     Run dialog (`shell_guard`) -> `confirm` (+ `gate`) first
+  6. forward to upstream                       7. IPC `tool_done` (fire and forget, own thread)
 `AskUser` is answered locally via IPC `ask`.
+
+Time budget: claude gives a call MCP_TOOL_TIMEOUT (900 s). Every IPC wait of one call is limited to what
+is left of `CALL_BUDGET - MIN_FORWARD_TIMEOUT`, and the call is forwarded only with at least
+`MIN_FORWARD_TIMEOUT` of the budget left; otherwise it is denied (never forwarded after claude gave up).
+
+Cancellation: `notifications/cancelled` from claude marks the call; a call still waiting in gate /
+confirm / ask wakes up at once and is never forwarded, and no response is sent for it (MCP spec).
+A call ALREADY FORWARDED is not interrupted by a later pause or cancellation (the cancellation is passed
+on to windows-mcp, which may ignore it): the action is already happening on the desktop. This is
+inherent; the island tells the user that the agent is paused, and the next call is gated.
 
 Only `tools` (and `logging`) capabilities are exposed; other MCP features of the upstream are not proxied
 (nothing else goes through the gate). Upstream crash: pending calls get isError, the upstream is
 restarted once (re-initialized with the client's params); after a second failure every call is isError.
+Test overrides (`HK_TEST_MODE`, `HK_UPSTREAM_COMMAND`, `HK_TEST_CLIPBOARD_EXCLUDED`) are ignored in the
+frozen build.
 """
 
 from __future__ import annotations
@@ -34,7 +48,16 @@ from typing import Any, BinaryIO
 from hotkey_agent import __version__, paths, tool_policy
 from hotkey_agent.config import LoggingCfg
 from hotkey_agent.i18n import t
-from hotkey_agent.ipc import ENV_ADDRESS, ENV_KEY, IpcError, ipc_request, op_timeout
+from hotkey_agent.ipc import (
+    ENV_ADDRESS,
+    ENV_KEY,
+    IpcCancelled,
+    IpcError,
+    IpcTimeout,
+    ipc_request,
+    op_timeout,
+)
+from hotkey_agent.mcp_proxy import shell_guard
 from hotkey_agent.mcp_proxy.upstream import Upstream, UpstreamError, upstream_env
 
 log = logging.getLogger(__name__)
@@ -52,9 +75,15 @@ MAX_SPAWNS = 2               # initial start + one restart
 INIT_TIMEOUT = 170.0         # first uvx run downloads Python 3.14 (claude's MCP_TIMEOUT is 180 s)
 LIST_TIMEOUT = 60.0
 CALL_BUDGET = 880.0          # whole tools/call incl. gate/confirm; claude's MCP_TOOL_TIMEOUT is 900 s
-MIN_FORWARD_TIMEOUT = 30.0
+MIN_FORWARD_TIMEOUT = 30.0   # budget reserved for the upstream call itself
 CONFIG_ATTEMPTS = 3
 SUMMARY_ARGS_MAX = 300
+SUMMARY_TEXT_MAX = 2000
+LOCK_POLL_S = 0.1
+# Tools that act on the focused window / pointer: forwarded one at a time (the shell check of a Type
+# must still hold when it runs).
+INPUT_TOOLS = frozenset({"Click", "Type", "Scroll", "Move", "Shortcut", "MultiSelect", "MultiEdit", "App"})
+SHELL_GUARDED_TOOLS = frozenset({"Type", "MultiEdit"})
 
 _VERSION_RE = re.compile(r"\d+(\.\d+){1,3}")
 _FORWARD_NOTIFICATIONS = frozenset({
@@ -73,6 +102,8 @@ _FALLBACK: dict[str, str] = {
     "proxy.denied.not_confirmed": "Дію не підтверджено користувачем. Не повторюй її без нового дозволу.",
     "proxy.denied.ipc": "Немає зв'язку з програмою Hotkey Agent. Дію не виконано.",
     "proxy.denied.generic": "Дію заборонено. Її не виконано.",
+    "proxy.denied.timeout": "Час на цю дію вичерпано. Її не виконано.",
+    "proxy.confirm.shell_target": "Введення в командний рядок ({target}), буде натиснуто Enter:",
     "proxy.invalid_args": "Неправильні аргументи для інструмента {tool}.",
     "proxy.upstream_crashed": "Windows-MCP аварійно завершився під час дії. Результат невідомий.",
     "proxy.upstream_error": "Помилка Windows-MCP: {message}",
@@ -115,6 +146,8 @@ def deny_text(tool: str, reason: str) -> str:
         return tr("proxy.denied.ipc")
     if reason == "not_confirmed":
         return tr("proxy.denied.not_confirmed")
+    if reason == "timeout":
+        return tr("proxy.denied.timeout")
     return tr(_DENY_KEYS.get(reason, "proxy.denied.generic"))
 
 
@@ -157,6 +190,35 @@ def confirm_summary(tool: str, args: dict) -> str:
     if len(detail) > SUMMARY_ARGS_MAX:
         detail = detail[:SUMMARY_ARGS_MAX] + "..."
     return head + "\n" + detail
+
+
+def shell_confirm_summary(tool: str, args: dict, target: str) -> str:
+    """Confirm text for typing into a shell: the target and the whole text that would be entered."""
+    text = shell_guard.typed_text(tool, args)
+    if len(text) > SUMMARY_TEXT_MAX:
+        text = text[:SUMMARY_TEXT_MAX] + "..."
+    return f"{tool}: {describe(tool, args)}\n{tr('proxy.confirm.shell_target', target=target)}\n{text}"
+
+
+def id_key(value: Any) -> tuple[str, Any] | None:
+    """Hashable key for a JSON-RPC id (string or number); None for anything else (lists, dicts, bool)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        return ("s", value)
+    if isinstance(value, (int, float)):
+        return ("n", value)
+    return None
+
+
+class _Call:
+    """State of one client tools/call (keyed by its JSON-RPC id)."""
+
+    __slots__ = ("cancelled", "upstream_id")
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self.upstream_id: int | None = None
 
 
 def ask_user_spec() -> dict:
@@ -233,20 +295,23 @@ def _load_logging_cfg() -> LoggingCfg:
 
 
 class Proxy:
-    def __init__(self, out: BinaryIO, env: dict[str, str] | None = None) -> None:
+    def __init__(self, out: BinaryIO, env: dict[str, str] | None = None, *, log_stderr: bool = False) -> None:
         self.env = dict(os.environ if env is None else env)
         self.out = out
-        self.test_mode = self.env.get(ENV_TEST_MODE) == "1"
+        # Test overrides never apply to the shipped exe.
+        self.test_mode = self.env.get(ENV_TEST_MODE) == "1" and not getattr(sys, "frozen", False)
         self.ipc_address = self.env.get(ENV_ADDRESS, "")
         self.ipc_key = self.env.get(ENV_KEY, "")
+        self.log_stderr = log_stderr
         self._out_lock = threading.Lock()
         self._up_lock = threading.Lock()
         self._map_lock = threading.Lock()
+        self._desktop_lock = threading.Lock()
         self._up: Upstream | None = None
         self._spawns = 0
         self._shutting_down = False
         self._client_init: dict | None = None
-        self._inflight: dict[Any, int] = {}  # client request id -> upstream request id
+        self._calls: dict[tuple[str, Any], _Call] = {}  # in-flight client tools/call by id_key
         self.degraded = True
         self.allowed: set[str] = set()
         self.vision = False
@@ -277,6 +342,30 @@ class Proxy:
         except IpcError as e:
             log.warning("IPC %s failed: %s", op, e)
             return None
+
+    def _ipc_wait(self, op: str, deadline: float, cancel: threading.Event,
+                  **fields: Any) -> tuple[dict | None, str]:
+        """IPC request limited to the call's budget. (reply, "") or (None, "timeout"|"client_cancelled"|"ipc")."""
+        timeout = op_timeout(op)
+        limited = False
+        left = deadline - time.monotonic()
+        if left < timeout:
+            timeout, limited = left, True
+        if timeout <= 0:
+            return None, "timeout"
+        try:
+            return ipc_request(self.ipc_address, self.ipc_key, {"op": op, **fields}, timeout,
+                               cancel=cancel), ""
+        except IpcCancelled:
+            return None, "client_cancelled"
+        except IpcTimeout:
+            if limited:
+                return None, "timeout"
+            log.warning("IPC %s timed out", op)
+            return None, "ipc"
+        except IpcError as e:
+            log.warning("IPC %s failed: %s", op, e)
+            return None, "ipc"
 
     def configure(self) -> None:
         """Fetch the config over IPC. Without it the proxy runs degraded: only AskUser, no upstream."""
@@ -317,7 +406,7 @@ class Proxy:
             raise UpstreamError("upstream gave up")
         self._spawns += 1
         up = Upstream(self.upstream_argv, upstream_env(self.env), self._on_upstream_request,
-                      self._on_upstream_notification, self._on_upstream_exit)
+                      self._on_upstream_notification, self._on_upstream_exit, log_stderr=self.log_stderr)
         self._up = up
         up.start()
         return up
@@ -422,20 +511,47 @@ class Proxy:
         if "id" not in msg or msg["id"] is None:
             self._client_notification(method, msg.get("params"))
             return
-        threading.Thread(target=self._handle_request, args=(msg["id"], method, msg.get("params")),
+        rid = msg["id"]
+        key = id_key(rid)
+        if key is None:
+            self._error(None, -32600, "Invalid Request")
+            return
+        call: _Call | None = None
+        if method == "tools/call":
+            # Registered before the worker starts, so a cancellation that follows is never missed.
+            with self._map_lock:
+                if key in self._calls:
+                    call = None
+                else:
+                    call = self._calls[key] = _Call()
+            if call is None:
+                self._error(rid, -32600, "Duplicate request id")
+                return
+        threading.Thread(target=self._handle_request, args=(rid, method, msg.get("params"), call),
                          name=f"req-{method}", daemon=True).start()
 
     def _client_notification(self, method: str, params: Any) -> None:
         if method != "notifications/cancelled" or not isinstance(params, dict):
             return  # notifications/initialized was already sent to the upstream by the proxy
+        key = id_key(params.get("requestId"))
+        if key is None:
+            log.info("notifications/cancelled with an invalid requestId ignored")
+            return
         with self._map_lock:
-            uid = self._inflight.get(params.get("requestId"))
+            call = self._calls.get(key)
+            if call is None:
+                return
+            call.cancelled.set()  # wakes a gate / confirm / ask wait; the call is never forwarded
+            uid = call.upstream_id
+        log.info("tools/call cancelled by the client")
         up = self._up
         if uid is not None and up is not None and up.alive:
+            reason = params.get("reason")
             with contextlib.suppress(UpstreamError):
-                up.notify("notifications/cancelled", {"requestId": uid, "reason": params.get("reason")})
+                up.notify("notifications/cancelled",
+                          {"requestId": uid, "reason": reason if isinstance(reason, str) else None})
 
-    def _handle_request(self, rid: Any, method: str, params: Any) -> None:
+    def _handle_request(self, rid: Any, method: str, params: Any, call: _Call | None = None) -> None:
         params = params if isinstance(params, dict) else {}
         try:
             if method == "initialize":
@@ -445,7 +561,12 @@ class Proxy:
             elif method == "tools/list":
                 self._respond(rid, self._tools_list(params))
             elif method == "tools/call":
-                self._respond(rid, self._tools_call(rid, params))
+                call = call or _Call()
+                result = self._tools_call(rid, params, call)
+                if call.cancelled.is_set():
+                    log.info("no response for a cancelled tools/call")  # MCP: do not answer
+                else:
+                    self._respond(rid, result)
             elif method == "logging/setLevel":
                 self._forward_plain(rid, method, params)
             else:
@@ -453,6 +574,12 @@ class Proxy:
         except Exception:
             log.exception("request %s failed", method)
             self._error(rid, -32603, "Internal error")
+        finally:
+            if call is not None:
+                key = id_key(rid)
+                with self._map_lock:
+                    if key is not None and self._calls.get(key) is call:
+                        del self._calls[key]
 
     def _forward_plain(self, rid: Any, method: str, params: dict) -> None:
         try:
@@ -503,15 +630,38 @@ class Proxy:
 
     # ---- tools/call ----------------------------------------------------------------------------------
 
-    def _gate(self, call_id: str, tool: str, args: dict) -> str:
+    def _gate(self, call_id: str, tool: str, args: dict, deadline: float, call: _Call) -> str:
         """'' when allowed, else a deny reason."""
-        reply = self._ipc("gate", call_id=call_id, tool=tool, args=args)
+        reply, err = self._ipc_wait("gate", deadline, call.cancelled, call_id=call_id, tool=tool, args=args)
         if reply is None:
-            return "ipc"
-        if reply.get("allow") is True:
-            return ""
-        reason = reply.get("reason")
-        return reason if isinstance(reason, str) and reason else "denied"
+            return err
+        if reply.get("allow") is not True:
+            reason = reply.get("reason")
+            return reason if isinstance(reason, str) and reason else "denied"
+        return "client_cancelled" if call.cancelled.is_set() else ""
+
+    def _confirm(self, call_id: str, tool: str, args: dict, summary: str, deadline: float, call: _Call,
+                 gated: bool) -> str:
+        """IPC confirm, then the gate again (a pause/cancel may have started meanwhile). '' = go on."""
+        reply, err = self._ipc_wait("confirm", deadline, call.cancelled, call_id=call_id, tool=tool, args=args,
+                                    summary=summary)
+        if reply is None:
+            return err
+        if reply.get("allow") is not True:
+            return "not_confirmed"
+        if call.cancelled.is_set():
+            return "client_cancelled"
+        if gated:
+            return self._gate(call_id, tool, args, deadline, call)
+        return ""
+
+    def _acquire_desktop(self, deadline: float, call: _Call) -> str:
+        while not self._desktop_lock.acquire(timeout=LOCK_POLL_S):
+            if call.cancelled.is_set():
+                return "client_cancelled"
+            if time.monotonic() >= deadline:
+                return "timeout"
+        return ""
 
     def _clipboard_excluded(self) -> bool:
         if self.test_mode:
@@ -526,8 +676,25 @@ class Proxy:
             log.warning("clipboard exclusion check failed (%s); treating as excluded", type(e).__name__)
             return True
 
-    def _tools_call(self, rid: Any, params: dict) -> dict:
+    @staticmethod
+    def _shell_target(tool: str, args: dict) -> str | None:
+        if tool not in SHELL_GUARDED_TOOLS:
+            return None
+        try:
+            return shell_guard.shell_target(tool, args)
+        except Exception as e:  # fail closed
+            log.info("shell guard failed (%s)", type(e).__name__)
+            return "?"
+
+    def _deny(self, name: str, reason: str, stage: str) -> dict:
+        log.info("tools/call %s denied (%s): %s", name, stage, reason)
+        return text_result(deny_text(name, reason), True)
+
+    def _tools_call(self, rid: Any, params: dict, call: _Call | None = None) -> dict:
         started = time.monotonic()
+        call = call or _Call()
+        end = started + CALL_BUDGET           # claude gives up a little after this
+        ipc_deadline = end - MIN_FORWARD_TIMEOUT  # waits must leave time for the upstream call
         name = params.get("name")
         args = params.get("arguments")
         if args is None:
@@ -537,7 +704,7 @@ class Proxy:
         if not isinstance(args, dict):
             return text_result(tr("proxy.invalid_args", tool=name), True)
         if name == ASK_USER:
-            return self._ask_user(args)
+            return self._ask_user(args, ipc_deadline, call)
         if name not in self.allowed:
             log.info("tools/call %s denied: not allowed", name)
             return text_result(deny_text(name, "not_allowed"), True)
@@ -547,32 +714,55 @@ class Proxy:
         call_id = uuid.uuid4().hex
         gated = name in tool_policy.PAUSE_TOOLS
         if gated:
-            reason = self._gate(call_id, name, args)
+            reason = self._gate(call_id, name, args, ipc_deadline, call)
             if reason:
-                log.info("tools/call %s denied by gate: %s", name, reason)
-                return text_result(deny_text(name, reason), True)
+                return self._deny(name, reason, "gate")
+        confirmed = False
         if tool_policy.is_destructive_call(name, args):
-            reply = self._ipc("confirm", call_id=call_id, tool=name, args=args,
-                              summary=confirm_summary(name, args))
-            if reply is None:
-                return text_result(deny_text(name, "ipc"), True)
-            if reply.get("allow") is not True:
-                log.info("tools/call %s not confirmed", name)
-                return text_result(deny_text(name, "not_confirmed"), True)
-            if gated:
-                reason = self._gate(call_id, name, args)
-                if reason:
-                    log.info("tools/call %s denied by gate after confirm: %s", name, reason)
-                    return text_result(deny_text(name, reason), True)
+            reason = self._confirm(call_id, name, args, confirm_summary(name, args), ipc_deadline, call, gated)
+            if reason:
+                return self._deny(name, reason, "confirm")
+            confirmed = True
 
         fwd_args = sanitize_args(name, args, self.vision)
         if is_clipboard_read(name, fwd_args) and self._clipboard_excluded():
             log.info("tools/call Clipboard read blocked: clipboard excluded")
             return text_result(tr("proxy.clipboard_hidden"), False)
 
-        fwd_params = dict(params)
-        fwd_params["arguments"] = fwd_args
-        result, ok = self._forward_call(rid, name, fwd_params, started)
+        locked = False
+        try:
+            if name in INPUT_TOOLS:
+                reason = self._acquire_desktop(ipc_deadline, call)
+                if reason:
+                    return self._deny(name, reason, "lock")
+                locked = True
+                # Checked under the lock right before forwarding: no other input call can move the focus
+                # in between. Typing a line into a shell == running a command -> ask first.
+                target = None if confirmed else self._shell_target(name, args)
+                if target is not None:
+                    self._desktop_lock.release()
+                    locked = False
+                    log.info("tools/call %s types into a shell window; asking for confirmation", name)
+                    reason = self._confirm(call_id, name, args, shell_confirm_summary(name, args, target),
+                                           ipc_deadline, call, gated)
+                    if reason:
+                        return self._deny(name, reason, "shell confirm")
+                    reason = self._acquire_desktop(ipc_deadline, call)
+                    if reason:
+                        return self._deny(name, reason, "lock")
+                    locked = True
+            if call.cancelled.is_set():
+                return self._deny(name, "client_cancelled", "before forward")
+            left = end - time.monotonic()
+            if left < MIN_FORWARD_TIMEOUT:
+                return self._deny(name, "timeout", "budget")  # never forward after claude gave up
+
+            fwd_params = dict(params)
+            fwd_params["arguments"] = fwd_args
+            result, ok = self._forward_call(name, fwd_params, left, call)
+        finally:
+            if locked:
+                self._desktop_lock.release()
         duration_ms = int((time.monotonic() - started) * 1000)
         log.info("tools/call %s ok=%s ms=%d", name, ok, duration_ms)
         done = {"call_id": call_id, "tool": name, "args": fwd_args, "ok": ok, "duration_ms": duration_ms,
@@ -581,7 +771,7 @@ class Proxy:
                          daemon=True).start()
         return result
 
-    def _forward_call(self, rid: Any, name: str, params: dict, started: float) -> tuple[dict, bool]:
+    def _forward_call(self, name: str, params: dict, timeout: float, call: _Call) -> tuple[dict, bool]:
         try:
             up = self.ensure_upstream()
         except UpstreamError as e:
@@ -590,9 +780,8 @@ class Proxy:
 
         def remember(uid: int) -> None:
             with self._map_lock:
-                self._inflight[rid] = uid
+                call.upstream_id = uid
 
-        timeout = max(MIN_FORWARD_TIMEOUT, CALL_BUDGET - (time.monotonic() - started))
         try:
             resp = up.request("tools/call", params, timeout, on_id=remember)
         except UpstreamError as e:
@@ -600,7 +789,7 @@ class Proxy:
             return text_result(tr("proxy.upstream_crashed"), True), False
         finally:
             with self._map_lock:
-                self._inflight.pop(rid, None)
+                call.upstream_id = None
         if "error" in resp:
             err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
             message = str(err.get("message") or "")[:500]
@@ -610,7 +799,7 @@ class Proxy:
             return text_result(tr("proxy.upstream_error", message="invalid result"), True), False
         return result, result.get("isError") is not True
 
-    def _ask_user(self, args: dict) -> dict:
+    def _ask_user(self, args: dict, deadline: float, call: _Call) -> dict:
         question = args.get("question")
         if not isinstance(question, str) or not question.strip():
             return text_result(tr("proxy.invalid_args", tool=ASK_USER), True)
@@ -618,8 +807,8 @@ class Proxy:
         options = [o for o in raw if isinstance(o, str)] if isinstance(raw, list) else []
         allow_text = args.get("allow_text")
         allow_text = allow_text if isinstance(allow_text, bool) else not options
-        reply = self._ipc("ask", call_id=uuid.uuid4().hex, question=question, options=options,
-                          allow_text=allow_text or not options)
+        reply, _err = self._ipc_wait("ask", deadline, call.cancelled, call_id=uuid.uuid4().hex,
+                                     question=question, options=options, allow_text=allow_text or not options)
         answer = reply.get("answer") if reply is not None else None
         if not isinstance(answer, str):
             return text_result(tr("proxy.ask.no_answer"), True)
@@ -633,7 +822,10 @@ class Proxy:
                 line = inp.readline()
                 if not line:
                     break
-                self.handle_line(line)
+                try:
+                    self.handle_line(line)
+                except Exception as e:  # one bad message must never stop the proxy
+                    log.error("client message dropped (%s)", type(e).__name__)
         except (OSError, ValueError) as e:
             log.warning("stdin failed (%s)", type(e).__name__)
         finally:
@@ -647,13 +839,15 @@ def run(argv: list[str]) -> int:
     out = sys.stdout.buffer
     inp = sys.stdin.buffer
     sys.stdout = sys.stderr  # stray prints must never corrupt the protocol stream
+    log_cfg = _load_logging_cfg()
     try:
         from hotkey_agent.logging_setup import setup_logging
 
-        setup_logging(_load_logging_cfg(), console=False, name=f"mcp-proxy-{os.getpid()}")
+        setup_logging(log_cfg, console=False, name=f"mcp-proxy-{os.getpid()}")
     except Exception as e:
         print(f"hk-mcp-proxy: logging setup failed ({type(e).__name__})", file=sys.stderr)
-    proxy = Proxy(out)
+    # windows-mcp stderr may echo what the agent typed / read: logged (DEBUG) only with tool-call logging.
+    proxy = Proxy(out, log_stderr=log_cfg.enabled and log_cfg.log_tool_calls)
     proxy.configure()
     proxy.start_upstream()
     return proxy.serve(inp)

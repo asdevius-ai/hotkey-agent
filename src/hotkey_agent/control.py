@@ -151,6 +151,10 @@ class AgentControl:
         if op == "gate":
             return self._gate(msg)
         if op == "confirm":
+            if not getattr(self._cfg.tools, "confirm_destructive", True):
+                # The user turned confirmations off in the settings: allow while a task is bound. Pause and the
+                # kill-switch still apply (the proxy re-runs the gate after confirm).
+                return {"allow": self.task_id is not None}
             return self._confirm(msg)
         if op == "ask":
             return self._ask(msg)

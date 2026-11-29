@@ -340,7 +340,9 @@ class SettingsWindow(QDialog):
     def _page_tools(self) -> QWidget:
         self.vision_check = QCheckBox(t("settings.tools.vision_fallback"))
         self.vision_warning = _warning_box(t("settings.tools.vision_warning"))
-        return self._wrap(self.vision_check, self.vision_warning)
+        self.confirm_check = QCheckBox(t("settings.tools.confirm_destructive"))
+        self.confirm_warning = _warning_box(t("settings.tools.confirm_warning"))
+        return self._wrap(self.vision_check, self.vision_warning, self.confirm_check, self.confirm_warning)
 
     def _page_usage(self) -> QWidget:
         self.budget_5h = _dspin(0, 1_000_000, 0.5, 2)
@@ -406,6 +408,7 @@ class SettingsWindow(QDialog):
         self.cdp_port.setValue(cfg.cdp.port)
         self._sync_cdp_buttons(cfg.cdp.enabled)
         self.vision_check.setChecked(cfg.tools.vision_fallback)
+        self.confirm_check.setChecked(cfg.tools.confirm_destructive)
         self.budget_5h.setValue(cfg.usage.budget_usd_5h)
         self.budget_week.setValue(cfg.usage.budget_usd_week)
         self.history_enabled.setChecked(cfg.history.enabled)
@@ -438,6 +441,7 @@ class SettingsWindow(QDialog):
         c.cdp.enabled = self.cdp_enabled.isChecked()
         c.cdp.port = self.cdp_port.value()
         c.tools.vision_fallback = self.vision_check.isChecked()
+        c.tools.confirm_destructive = self.confirm_check.isChecked()
         c.usage.budget_usd_5h = float(self.budget_5h.value())
         c.usage.budget_usd_week = float(self.budget_week.value())
         c.history.enabled = self.history_enabled.isChecked()

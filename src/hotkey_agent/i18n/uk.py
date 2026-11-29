@@ -156,6 +156,8 @@ STRINGS: dict[str, str] = {
     "settings.context.privacy_note": "Контекст передається в Claude разом із командою. Не вмикайте зайве.",
     "settings.tools.windows_mcp_version": "Версія Windows-MCP",
     "settings.tools.vision_fallback": "Дозволити знімки екрана",
+    "settings.tools.confirm_destructive": "Підтверджувати небезпечні дії (видалення, PowerShell-зміни, завершення процесів)",
+    "settings.tools.confirm_warning": "Якщо вимкнути, агент виконуватиме такі дії без вашого «Так». Пауза й аварійна зупинка Ctrl+Alt+Esc працюють і далі.",
     "settings.tools.vision_warning": (
         "Знімки екрана надсилаються в Claude і можуть містити конфіденційні дані. "
         "Вмикайте, лише коли текстового опису екрана замало."

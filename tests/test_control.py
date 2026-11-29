@@ -234,3 +234,19 @@ def test_kill_state_resets_on_begin(h: Harness) -> None:
     h.ctl.begin_task("t1")
     assert h.pause.state == PauseState.RUNNING
     assert h.ctl.task_id == "t1"
+
+
+def test_confirm_auto_allowed_when_disabled_in_settings():
+    from hotkey_agent.config import Config
+    from hotkey_agent.control import AgentControl
+    from hotkey_agent.pause import PauseController
+
+    cfg = Config()
+    cfg.tools.confirm_destructive = False
+    asked = []
+    c = AgentControl(cfg, PauseController(4), on_question=asked.append, on_confirm=asked.append,
+                     on_tool_done=lambda d: None)
+    msg = {"op": "confirm", "call_id": "x", "tool": "PowerShell", "args": {"command": "rm x"}, "summary": "s"}
+    assert c.handle(msg) == {"allow": False}      # no task bound
+    c.begin_task("t1")
+    assert c.handle(msg) == {"allow": True} and asked == []

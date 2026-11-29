@@ -72,6 +72,7 @@ class ContextCfg:
 class ToolsCfg:
     windows_mcp_version: str = "0.9.0"
     vision_fallback: bool = False
+    confirm_destructive: bool = True   # island "Так/Ні" before destructive tool calls (user can turn it off)
     whitelist: list[str] = field(default_factory=lambda: list(tool_policy.DEFAULT_WHITELIST))
 
 

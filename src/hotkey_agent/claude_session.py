@@ -327,9 +327,10 @@ _SENTENCE_END = re.compile(r"[.!?…](?=\s|$)")
 
 
 def first_sentence(text: str, limit: int = SHORT_MAX) -> str:
-    """First sentence of the first non-empty line, at most ``limit`` characters."""
+    """First sentence of the first non-empty line, at most ``limit`` characters (markdown markers removed)."""
     s = ""
-    for line in (text or "").strip().splitlines():
+    text = re.sub(r"(\*\*|__|`+|^#+\s*|^\s*[-*]\s+)", "", text or "", flags=re.MULTILINE)
+    for line in text.strip().splitlines():
         if line.strip():
             s = " ".join(line.split())
             break

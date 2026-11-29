@@ -712,3 +712,10 @@ def test_resolve_claude_falls_back_to_native_install_dir(tmp_path, monkeypatch):
     cfg = Config()
     cfg.general.claude_command = ["claude"]
     assert cs.resolve_claude_command(cfg) == [str(exe)]
+
+
+def test_first_sentence_strips_markdown():
+    from hotkey_agent.claude_session import first_sentence
+
+    assert first_sentence("Калькулятор відкрито, а 12345 × 678 = **8 369 910**.") == \
+        "Калькулятор відкрито, а 12345 × 678 = 8 369 910."

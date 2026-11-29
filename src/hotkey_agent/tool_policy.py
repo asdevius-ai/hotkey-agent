@@ -32,48 +32,67 @@ PAUSE_TOOLS = frozenset({
     "Clipboard", "Process", "FileSystem", "Registry",
 })
 
-# Fail-closed policy: a PowerShell call runs WITHOUT confirmation only if every pipeline segment starts
-# with an allowlisted read-only cmdlet, or the whole script is a plain program/URL launch. Anything else
-# (unknown cmdlets, aliases, .NET calls, subexpressions, redirection, encoded commands, unknown argument
-# shape) needs an explicit "Так" in the island. The system prompt also tells the model to ask first.
+# Fail-closed allowlist policy. A PowerShell call runs WITHOUT confirmation only if:
+#   * it is a single line of plain printable ASCII made only of _PS_SAFE_CHARS (no ( ) { } [ ] $ ; & < > ` @ %
+#     , newlines, non-ASCII "smart" quotes, ...), and
+#   * it is either a launch of a bare program name / http(s) URL, or a pipeline whose every segment starts with
+#     an allowlisted read-only cmdlet that cannot read file contents, the clipboard or secrets.
+# Everything else needs an explicit "Так" in the island. The model cannot widen this.
 _PS_READONLY = frozenset({
-    "get-process", "get-childitem", "get-item", "get-itemproperty", "get-content", "get-date", "get-location",
-    "get-clipboard", "get-command", "get-help", "get-service", "get-computerinfo", "get-culture",
-    "get-volume", "get-psdrive", "get-ciminstance", "get-wmiobject", "get-startapps", "get-appxpackage",
-    "get-netadapter", "get-netipaddress", "get-host", "get-uptime", "get-member", "get-random",
+    "get-process", "get-childitem", "get-date", "get-location", "get-command", "get-help", "get-service",
+    "get-computerinfo", "get-culture", "get-volume", "get-psdrive", "get-startapps", "get-appxpackage",
+    "get-netadapter", "get-netipaddress", "get-host", "get-uptime", "get-random",
     "select-object", "where-object", "sort-object", "measure-object", "group-object", "format-table",
     "format-list", "format-wide", "out-string", "convertto-json", "convertto-csv", "test-path",
-    "resolve-path", "split-path", "join-path", "write-output", "select-string", "test-connection",
-    "foreach-object",
+    "test-connection",
 })
-_PS_FORBIDDEN = re.compile(
-    r"(?i)(\[[^\]]*\]\s*::|\$\(|@\(|`|>|<|&|\binvoke-|\biex\b|-enc|-encodedcommand|\bnew-object\b|"
-    r"\badd-type\b|-verb\b|\brunas\b|\bscriptblock\b|\{)"
-)
+_PS_SAFE_CHARS = re.compile(r"^[A-Za-z0-9 \t\-_.:\\/*'\"=|+?#~]+$")
+_PS_FORBIDDEN = re.compile(r"(?i)(\binvoke-|\biex\b|-enc|-encodedcommand|-verb\b|\brunas\b|\\\\|::)")
+_URL = re.compile(r"(?i)^https?://[A-Za-z0-9\-._~:/?#=&%+]+$")
+_BARE_NAME = re.compile(r"^[A-Za-z0-9_\-]+(\.exe)?$")
+# Program names that would open a command interpreter / script host / system tool: always confirm.
+SHELL_PROGRAMS = frozenset({
+    "powershell", "pwsh", "cmd", "wt", "windowsterminal", "bash", "wsl", "wscript", "cscript", "mshta",
+    "rundll32", "regsvr32", "reg", "regedit", "msiexec", "certutil", "bitsadmin", "schtasks", "sc", "net",
+    "netsh", "diskpart", "bcdedit", "control", "mmc", "taskkill", "shutdown", "format", "explorer",
+    "python", "pythonw", "node", "conhost", "openconsole",
+})
 _PS_LAUNCH = re.compile(
-    r"(?i)^\s*(start-process|start|saps)\s+(-filepath\s+)?(\"[^\"';|&$`]+\"|'[^\"';|&$`]+'|[\w.:/\\\-]+)"
-    r"(\s+-windowstyle\s+(normal|maximized|minimized))?\s*$"
+    r"(?i)^(start-process|start|saps)\s+(-filepath\s+)?(?P<q>['\"]?)(?P<target>[^'\"\s]+)(?P=q)"
+    r"(\s+-windowstyle\s+(normal|maximized|minimized))?$"
 )
 _PS_ARG_KEYS = ("command", "script", "code", "cmd")
 _READ_MODES = frozenset({"read", "list", "search", "inspect", "info", "get", "query"})
 
 
+def is_shell_program(name: str) -> bool:
+    base = name.strip().strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    base = re.sub(r"\.(exe|com|bat|cmd)$", "", base)
+    return base in SHELL_PROGRAMS or "powershell" in base or "terminal" in base or "командний" in base
+
+
+def _launch_is_safe(target: str) -> bool:
+    if _URL.match(target):
+        return True
+    return bool(_BARE_NAME.match(target)) and not is_shell_program(target)
+
+
 def _powershell_needs_confirm(script: str) -> bool:
     script = script.strip()
-    if not script:
+    if not script or "\n" in script or "\r" in script:
         return True
-    if _PS_LAUNCH.match(script):
-        return False
-    if _PS_FORBIDDEN.search(script):
+    if not script.isascii() or not _PS_SAFE_CHARS.match(script) or _PS_FORBIDDEN.search(script):
         return True
-    for statement in re.split(r"[;\n\r]+", script):
-        for segment in statement.split("|"):
-            seg = segment.strip()
-            if not seg:
-                continue
-            first = seg.split()[0].lower()
-            if first not in _PS_READONLY:
-                return True
+    launch = _PS_LAUNCH.match(script)
+    if launch:
+        return not _launch_is_safe(launch.group("target"))
+    for segment in script.split("|"):
+        seg = segment.strip()
+        if not seg:
+            return True
+        first = seg.split()[0].lower()
+        if first not in _PS_READONLY:
+            return True
     return False
 
 
@@ -96,8 +115,16 @@ def is_destructive_call(tool: str, args: dict) -> bool:
     if tool == "App":
         # mode launch (by Start-menu name) | launch_executable (any exe + args) | resize | switch.
         # launch_executable can run e.g. powershell.exe with arbitrary arguments -> always confirm.
+        # Launching a shell by name (PowerShell, cmd, Terminal, regedit, ...) followed by Type == arbitrary
+        # command execution, so it needs confirmation too.
         mode = str(args.get("mode") or "launch").lower()
-        return mode not in ("launch", "resize", "switch") or bool(args.get("executable") or args.get("args"))
+        if mode not in ("launch", "resize", "switch") or args.get("executable") or args.get("args"):
+            return True
+        return mode == "launch" and is_shell_program(str(args.get("name") or ""))
+    if tool == "Shortcut":
+        # Win+R (Run dialog) and Win+X (power-user menu) lead straight to command execution.
+        keys = str(args.get("shortcut") or "").lower().replace(" ", "")
+        return keys in ("win+r", "windows+r", "win+x", "windows+x")
     return False
 
 

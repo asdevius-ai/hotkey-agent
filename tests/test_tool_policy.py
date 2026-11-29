@@ -19,6 +19,23 @@ from hotkey_agent import tool_policy as tp
     "& calc",
     "Invoke-WebRequest http://x",
     "",
+    # Bypasses found in the stage-2 review:
+    "Write-Output (New-Item -ItemType File -Path x.txt)",
+    "Write-Output (Remove-Item -Recurse C:\\x)",
+    'start "x\u201c\nNew-Item smart.txt\n\u201c"',
+    "start \u201cnotepad\u201d",
+    "Get-Clipboard",
+    "Get-Content $env:USERPROFILE\\.claude\\.credentials.json",
+    "Get-Content run\\mcp.json",
+    "Select-String -Path x -Pattern key",
+    "start \\\\host\\share\\x.exe",
+    "start C:\\tools\\x.bat",
+    "start x.ps1",
+    "start powershell",
+    "Start-Process cmd",
+    "start shell:startup",
+    "Get-Process; Remove-Item x",
+    "Get-Date, Remove-Item x",
 ])
 def test_powershell_needs_confirmation(script: str) -> None:
     assert tp.is_destructive_call("PowerShell", {"command": script})
@@ -31,7 +48,8 @@ def test_powershell_needs_confirmation(script: str) -> None:
     "Start-Process notepad",
     "Start-Process 'https://example.com'",
     "start calc.exe",
-    "Get-Clipboard",
+    "Get-ChildItem C:\\Windows | Select-Object -First 3",
+    "start https://example.com/search?q=test",
 ])
 def test_powershell_safe(script: str) -> None:
     assert not tp.is_destructive_call("PowerShell", {"command": script})
@@ -61,6 +79,12 @@ def test_unknown_powershell_arg_shape_confirms() -> None:
     ("App", {"mode": "launch_executable", "executable": "powershell.exe", "args": ["-c", "rm x"]}, True),
     ("App", {"mode": "launch", "name": "x", "executable": "cmd.exe"}, True),
     ("Clipboard", {"mode": "set", "text": "x"}, False),
+    ("App", {"mode": "launch", "name": "PowerShell"}, True),
+    ("App", {"mode": "launch", "name": "Windows Terminal"}, True),
+    ("App", {"mode": "launch", "name": "Командний рядок"}, True),
+    ("App", {"mode": "launch", "name": "regedit"}, True),
+    ("Shortcut", {"shortcut": "win+r"}, True),
+    ("Shortcut", {"shortcut": "ctrl+c"}, False),
     ("Click", {"loc": [1, 2]}, False),
 ])
 def test_other_tools(tool: str, args: dict, expected: bool) -> None:

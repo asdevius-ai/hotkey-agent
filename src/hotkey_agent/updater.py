@@ -27,7 +27,8 @@ API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 SUMS_NAME = "SHA256SUMS.txt"
 
 DOWNLOAD_HOSTS = frozenset(
-    {"github.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com"}
+    {"github.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com",
+     "release-assets.githubusercontent.com"}  # GitHub serves release assets from here since 2025
 )
 API_HOSTS = DOWNLOAD_HOSTS | {"api.github.com"}
 

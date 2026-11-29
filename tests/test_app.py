@@ -25,7 +25,8 @@ class FakeHotkeys:
 
 
 class FakeHooks:
-    def __init__(self, *a, **k):
+    def __init__(self, on_real_input, *a, **k):
+        self.on_real_input = on_real_input
         self.started = 0
 
     def start(self):
@@ -91,6 +92,41 @@ def test_kill_switch_stops_task(app, monkeypatch):
     app.kill_switch()
     assert pump(lambda: app.running is None)
     assert app.history.list()[0].status == "stopped"
+
+
+def test_kill_switch_during_context_gathering_cancels_start(app, monkeypatch):
+    from hotkey_agent import context
+
+    def slow_gather(c, h=None):
+        time.sleep(0.5)
+        return context.ContextBundle(None, None, None, None, [], [])
+
+    monkeypatch.setattr(context, "gather", slow_gather)
+    app.on_submit("щось зроби")
+    assert app.submitting
+    app.kill_switch()
+    pump(lambda: False, timeout=1.5)
+    assert app.running is None and not app.submitting
+    assert app.history.list() == []
+
+
+def test_pause_is_ignored_while_question_pending(app, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "hang")
+    app.session.shutdown()
+    app.session = app._new_session()
+    app.session.start()
+    app.on_submit("довга задача")
+    assert pump(lambda: app.running is not None)
+    calls = []
+    monkeypatch.setattr(app.pause, "on_real_input", lambda: calls.append(1))
+    app.running.question_id = "q1"
+    app.hooks.on_real_input("mouse")       # user moves the mouse towards the question
+    assert calls == []
+    app.running.question_id = None
+    app.hooks.on_real_input("mouse")
+    assert calls == [1]
+    app.kill_switch()
+    assert pump(lambda: app.running is None)
 
 
 def test_fast_path_runs_locally(app, monkeypatch):

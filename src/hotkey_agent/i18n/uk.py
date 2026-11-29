@@ -299,6 +299,8 @@ STRINGS: dict[str, str] = {
     "error.claude_not_found": "Claude Code не знайдено. Встановіть його та повторіть.",
     "error.not_logged_in": "Ви не увійшли в Claude. Виконайте claude auth login.",
     "error.claude_crashed": "Claude несподівано завершився. Перезапускаю…",
+    "error.claude_restart_failed": "Claude не запускається. Перевірте встановлення та вхід.",
+    "error.api_key_source": "Claude використовує {source} замість вашої підписки",
     "error.claude_restarted": "Claude перезапущено, повторіть команду",
     "error.windows_mcp_failed": "Windows-MCP не відповідає. Перевірте uv та інтернет.",
     "error.busy": "Зараз виконується інше завдання",

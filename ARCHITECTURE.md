@@ -170,7 +170,8 @@ CLI). After each turn a `result`. Records argv/options/cwd/MCP env to `FAKE_CLAU
 ## 7. Claude session (`claude_session.py`)
 
 ```python
-def build_argv(cfg: Config, model: str, mcp_config_path: Path, system_prompt: str) -> list[str]
+def build_argv(cfg: Config, model: str, mcp_config_path: Path, system_prompt_path: Path) -> list[str]
+    # flags only; SessionManager prepends resolve_claude_command(cfg)
 def write_mcp_config(cfg: Config, ipc_address: str, ipc_authkey_hex: str) -> Path  # runtime_dir()/mcp.json
 def route_model(text: str, default_model: str) -> tuple[str, str]   # "!!x"->("opus","x"), "!x"->("sonnet","x")
 
@@ -212,6 +213,13 @@ created with `CREATE_NO_WINDOW` (no Job Object, see §1). Crash -> `SessionStatu
 task finishes with `error`, restart with exponential backoff (1,2,4..max). Process is rotated (fresh one
 started, old closed) after `idle_rotate_minutes` idle or after `max_turns_per_process` TASKS.
 `short` = first sentence of the result, <= 200 chars.
+Implemented behaviour (binding): a transient crash -> `SessionStatus("restarting", error.claude_crashed)`;
+`"crashed"` only when giving up (>5 exits in 60 s -> error.claude_restart_failed, or claude not found ->
+error.claude_not_found): the app then shows the onboarding hint. Idle rotation only for processes that ran
+a task (default model is replaced, idle sonnet/opus are just closed). If claude cannot start, `submit`
+emits TaskStarted + TaskFinished(error) instead of raising; `start()` never raises. The session does NOT
+write tool calls to the audit log: the app does it from `AgentControl.on_tool_done`. Events reach the sink
+from one dispatcher thread, in order.
 Verified facts (claude 2.1.330, see stream_protocol docstring): in a streaming-input process `usage` in
 `result` is per turn, but `total_cost_usd` and `modelUsage` are CUMULATIVE for the process: the session
 must report per-task deltas (and reset the baseline when a process is replaced). `system/init` may come

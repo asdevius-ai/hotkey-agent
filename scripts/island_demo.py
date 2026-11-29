@@ -1,0 +1,95 @@
+"""Dev tool: show the island and cycle through all its states with fake data (for eyeballing).
+
+Shows real windows on the desktop; it does not click or type anything. Not shipped behaviour.
+
+    uv run python scripts/island_demo.py                 # full cycle, repeats until closed (Ctrl+C)
+    uv run python scripts/island_demo.py --reduce-motion # pretend "Show animations" is off
+    uv run python scripts/island_demo.py --once          # one cycle, then exit
+
+The input box appears first: type something and press Enter (or wait 6 s), Esc hides it.
+Signals are printed to the console.
+"""
+
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+import time
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+
+from hotkey_agent.config import IslandCfg
+from hotkey_agent.ui import anim
+from hotkey_agent.ui.island import Island, IslandState
+
+LONG_PS = ("PowerShell: Get-ChildItem -Path $env:TEMP -Recurse -Filter *.log | Where-Object "
+           "{ $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force -Verbose")
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--reduce-motion", action="store_true")
+    ap.add_argument("--once", action="store_true")
+    args = ap.parse_args(argv)
+    if args.reduce_motion:
+        anim.reduce_motion = lambda: True
+
+    app = QApplication(sys.argv[:1])
+    island = Island(IslandCfg())
+    for name in ("submitted", "dismissed", "answered", "confirm_answered", "resume_clicked",
+                 "cancel_clicked", "open_history", "save_macro"):
+        getattr(island, name).connect(lambda *a, n=name: print(f"signal {n}{a}", flush=True))
+
+    started = time.monotonic()
+    steps: list[tuple[float, object]] = []
+
+    def at(delay: float, fn) -> None:  # noqa: ANN001
+        steps.append((delay, fn))
+
+    def running(step: str) -> None:
+        island.set_running(step, "haiku", started)
+
+    at(0.0, lambda: island.show_input(["відкрий калькулятор", "яка погода", "відкрий блокнот"]))
+    at(6.0, lambda: running("Думаю…") if island.state is IslandState.INPUT else None)
+    at(2.0, lambda: island.set_step("Відкриваю Блокнот…"))
+    at(2.0, lambda: island.set_step("Друкую текст у дуже довгому вікні з довгою назвою документа"))
+    at(2.5, lambda: island.set_question("Зберегти файл перед закриттям?", ["Так", "Ні", "Скасувати"],
+                                        False))
+    at(4.0, lambda: island.set_question("Як назвати файл?", [], True))
+    at(5.0, lambda: running("Зберігаю файл"))
+    at(2.0, lambda: island.set_confirm(LONG_PS))
+    at(6.0, lambda: running("Виконую команду PowerShell"))
+    at(2.0, lambda: island.set_paused(4.0))
+    at(5.0, lambda: running("Продовжую"))
+    at(2.0, lambda: island.set_done("Блокнот відкрито, текст надруковано і файл збережено на робочому "
+                                    "столі як чернетка.txt — можна перевіряти.", 1, True))
+    at(7.0, lambda: island.set_error("Не вдалося знайти вікно Блокнота"))
+    at(6.0, lambda: island.set_error("Зупинено", stopped=True))
+    at(6.0, None)   # end of cycle
+
+    idx = {"i": 0}
+
+    def advance() -> None:
+        i = idx["i"]
+        if i >= len(steps):
+            if args.once:
+                app.quit()
+                return
+            idx["i"] = 0
+            i = 0
+        delay, fn = steps[i]
+        idx["i"] = i + 1
+        QTimer.singleShot(int(delay * 1000), lambda: (fn() if fn else None, advance()))
+
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    keepalive = QTimer()          # lets Python see Ctrl+C while Qt runs
+    keepalive.start(250)
+    keepalive.timeout.connect(lambda: None)
+    advance()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

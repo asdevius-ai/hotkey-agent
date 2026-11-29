@@ -117,6 +117,8 @@ class App(QObject):
         self.prev_hwnd: int | None = None
         self.stop_replay = threading.Event()
         self.agent_paused = False           # tray "Пауза"
+        self.submit_gen = 0                 # bumped by kill-switch: stale submit workers are discarded
+        self.submitting = False             # between Enter and the task start / local result
         self.keys_for_island = False        # island expects typing: keyboard is not "intervention"
         self._windows: dict[str, object] = {}
 
@@ -177,7 +179,15 @@ class App(QObject):
     def _setup_hotkeys(self) -> None:
         from hotkey_agent.win32.hotkeys import HotkeyManager
 
-        self.hotkeys = HotkeyManager(lambda name: self.bridge.run(lambda: self._on_hotkey(name)))
+        def on_trigger(name: str) -> None:  # hotkey thread
+            if name == KILL_SWITCH:
+                # Deny every further tool call and stop replays right now, without waiting for the GUI thread.
+                self.submit_gen += 1
+                self.stop_replay.set()
+                self.control.kill()
+            self.bridge.run(lambda: self._on_hotkey(name))
+
+        self.hotkeys = HotkeyManager(on_trigger)
         self._apply_hotkeys()
 
     def _apply_hotkeys(self) -> None:
@@ -195,7 +205,13 @@ class App(QObject):
             return any(left <= x < right and top <= y < bottom
                        for (left, top, right, bottom) in self.island.interactive_rects_snapshot())
 
-        self.hooks = InputHookThread(lambda _kind: self.pause.on_real_input(), ignore_point=ignore_point,
+        def on_real_input(_kind: str) -> None:  # dispatcher thread
+            run = self.running
+            if run is not None and (run.question_id or run.confirm_id):
+                return  # the agent is already blocked on the user's answer; don't hide the prompt
+            self.pause.on_real_input()
+
+        self.hooks = InputHookThread(on_real_input, ignore_point=ignore_point,
                                      ignore_keyboard=lambda: self.keys_for_island)
 
     # ---------------------------------------------------------------- hotkeys
@@ -206,7 +222,7 @@ class App(QObject):
             self.show_input()
 
     def show_input(self) -> None:
-        if self.running is not None:
+        if self.running is not None or self.submitting:
             return  # one task at a time; the island already shows its progress
         if self.agent_paused:
             self.tray.show_message(t("common.app_name"), t("tray.menu.paused_hint"))
@@ -223,6 +239,8 @@ class App(QObject):
         self.island.show_input(list(reversed(recent)), self.prev_hwnd)
 
     def kill_switch(self) -> None:
+        self.submit_gen += 1
+        self.submitting = False
         self.stop_replay.set()
         if self.running is not None:
             self.running.killed = True
@@ -235,6 +253,12 @@ class App(QObject):
         if not text:
             self.island.hide_animated()
             return
+        if self.running is not None or self.submitting:
+            self.island.set_error(t("error.busy"))
+            return
+        if self.agent_paused:
+            self.island.set_error(t("tray.menu.paused_hint"))
+            return
         remember = macros.parse_remember_command(text)
         if remember:
             self.offer_save_macro(remember)
@@ -244,6 +268,19 @@ class App(QObject):
             self._run_macro(macro)
             return
         cfg_ctx, hwnd = self.cfg.context, self.prev_hwnd
+        self.submitting = True
+        gen = self.submit_gen
+
+        def current() -> bool:
+            return gen == self.submit_gen
+
+        def finish(fn: Callable[[], None]) -> None:
+            def gui() -> None:
+                if not current():
+                    return  # the kill-switch fired while we were working: drop the result
+                self.submitting = False
+                fn()
+            self.bridge.run(gui)
 
         def work() -> None:
             match = None
@@ -254,11 +291,13 @@ class App(QObject):
             if match is not None:
                 ok, msg = True, match.reply
                 for act in match.actions:
+                    if not current():
+                        return
                     ok, m = actions.execute(act)
                     if not ok:
                         msg = m
                         break
-                self.bridge.run(lambda: self._local_done(text, ok, msg or match.reply))
+                finish(lambda: self._local_done(text, ok, msg or match.reply))
                 return
             time.sleep(0.08)  # the island has just returned focus to the previous window
             try:
@@ -266,7 +305,7 @@ class App(QObject):
                 ctx_text = context.format_for_prompt(bundle)
             except Exception:  # noqa: BLE001
                 ctx_text = ""
-            self.bridge.run(lambda: self._start_llm(text, ctx_text))
+            finish(lambda: self._start_llm(text, ctx_text))
 
         run_in_thread("submit", work)
 
@@ -459,6 +498,7 @@ class App(QObject):
         if run and run.confirm_id:
             self.control.answer_confirm(run.confirm_id, allow)
             run.confirm_id = None
+        self.keys_for_island = False
 
     def _on_tool_done(self, info: dict) -> None:  # IPC thread
         log_tool_call(str(info.get("task_id") or ""), str(info.get("tool") or ""), dict(info.get("args") or {}),

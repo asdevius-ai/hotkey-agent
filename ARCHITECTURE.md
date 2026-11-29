@@ -55,6 +55,7 @@ hotkey-agent.exe (GUI, PySide6, single instance)
 | `ipc.py` | IPC server/client and message schema | hard-problems (2c) |
 | `mcp_proxy/` | MCP stdio proxy (`__main__.py`, `proxy.py`, `upstream.py`) | hard-problems (2c) |
 | `pause.py` | pause state machine (pure logic) | hard-problems (2c) |
+| `control.py` | app-side IPC handler: gate/confirm/ask/tool_done/config, task binding, kill-switch (§10a) | hard-problems (2c) |
 | `context.py` | active window, selection (UIA / safe copy), clipboard (exclusion flags) | implementer (2c) |
 | `usage_meter.py` | limit meter: real rate-limit data if present, else own stats | implementer (2c) |
 | `win32/` (`api.py`, `hotkeys.py`, `input_hooks.py`, `monitors.py`) | ctypes Win32 | hard-problems (3) |
@@ -285,6 +286,23 @@ class PauseController:
     state: PauseState  # IDLE | RUNNING | PAUSED | CANCELLED ; seconds_left() -> float
 ```
 Thread-safe (Condition). `wait_allowed` also calls `tick()` internally so auto-resume works without a timer.
+
+## 10a. Agent control (`control.py`, app side of IPC)
+
+```python
+class AgentControl:
+    def __init__(self, cfg: Config, pause: PauseController,
+                 on_question: Callable[[TaskQuestion], None],     # UI shows question (called from IPC thread)
+                 on_confirm: Callable[[TaskConfirm], None],       # UI shows confirm
+                 on_tool_done: Callable[[dict], None])            # recording/log
+    def handle(self, msg: dict) -> dict          # the IpcServer handler (§8); thread-safe, blocking ops
+    def begin_task(self, task_id: str) -> None; def end_task(self) -> None
+    def kill(self) -> None                      # kill-switch: deny everything until next begin_task, wake waiters
+    def answer_question(self, call_id: str, answer: str | None) -> None
+    def answer_confirm(self, call_id: str, allow: bool) -> None
+```
+No task -> gate/confirm deny, ask -> null. gate blocks on `pause.wait_allowed()` (max 600 s). confirm/ask block
+on a per-call Event (max 300 s). kill/cancel wakes all waiters with deny/null.
 
 ## 11. Fast path, actions, macros
 

@@ -1,0 +1,393 @@
+"""Optional Chromium/Electron control through the DevTools protocol (CDP).
+
+Off by default. Talks ONLY to 127.0.0.1. Stdlib only: urllib for the HTTP endpoints and a minimal
+RFC 6455 WebSocket client (text frames, masked client frames, max message 8 MB).
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import socket
+import struct
+import subprocess
+from typing import Any
+from urllib.parse import urlparse
+from urllib.request import ProxyHandler, Request, build_opener
+
+from hotkey_agent.i18n import t
+from hotkey_agent.paths import app_dir
+
+log = logging.getLogger(__name__)
+
+LOCAL_HOST = "127.0.0.1"
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_BROWSER_EXES = {"chrome": "chrome.exe", "msedge": "msedge.exe", "brave": "brave.exe"}
+
+
+class CdpError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- config helpers
+
+def is_enabled(cfg: Any) -> bool:
+    return bool(getattr(getattr(cfg, "cdp", None), "enabled", False))
+
+
+def _port(cfg: Any) -> int:
+    port = getattr(cfg.cdp, "port", None)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+        raise CdpError(f"invalid CDP port: {port!r}")
+    return port
+
+
+def endpoint(cfg: Any) -> str:
+    return f"http://{LOCAL_HOST}:{_port(cfg)}"
+
+
+# ---------------------------------------------------------------- HTTP
+
+def _http_get_json(cfg: Any, path: str, timeout: float) -> Any:
+    opener = build_opener(ProxyHandler({}))  # never go through a proxy
+    req = Request(endpoint(cfg) + path)
+    with opener.open(req, timeout=timeout) as resp:
+        data = resp.read(MAX_MESSAGE_BYTES + 1)
+    if len(data) > MAX_MESSAGE_BYTES:
+        raise CdpError("response too large")
+    return json.loads(data.decode("utf-8"))
+
+
+def _raw_targets(cfg: Any, timeout: float) -> list[dict]:
+    data = _http_get_json(cfg, "/json/list", timeout)
+    if not isinstance(data, list):
+        return []
+    return [d for d in data if isinstance(d, dict) and d.get("type") in ("page", "webview")]
+
+
+def list_targets(cfg: Any, timeout: float = 2) -> list[dict]:
+    try:
+        raw = _raw_targets(cfg, timeout)
+    except (OSError, ValueError, CdpError) as exc:
+        log.debug("cdp list_targets failed: %s", exc)
+        return []
+    out = []
+    for d in raw:
+        tid = d.get("id")
+        if isinstance(tid, str) and _ID_RE.match(tid):
+            out.append({"id": tid, "title": str(d.get("title", "")), "url": str(d.get("url", ""))})
+    return out
+
+
+# ---------------------------------------------------------------- WebSocket
+
+def _check_ws_url(url: str, port: int) -> tuple[str, str]:
+    p = urlparse(url)
+    if p.scheme != "ws" or p.hostname not in (LOCAL_HOST, "localhost") or p.port != port:
+        raise CdpError("refusing non-local websocket url")
+    path = p.path or "/"
+    if p.query:
+        path += "?" + p.query
+    return p.hostname, path
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise CdpError("connection closed")
+        buf += chunk
+    return bytes(buf)
+
+
+def _mask(data: bytes, key: bytes) -> bytes:
+    return bytes(b ^ key[i % 4] for i, b in enumerate(data))
+
+
+class _WebSocket:
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+
+    @classmethod
+    def connect(cls, url: str, port: int, timeout: float) -> _WebSocket:
+        host, path = _check_ws_url(url, port)
+        sock = socket.create_connection((LOCAL_HOST, port), timeout=timeout)
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            req = (
+                f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(req.encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(1)
+                if not chunk:
+                    raise CdpError("handshake failed")
+                head += chunk
+                if len(head) > 16384:
+                    raise CdpError("handshake too large")
+            lines = head.decode("latin-1").split("\r\n")
+            if " 101" not in lines[0]:
+                raise CdpError("handshake rejected")
+            expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+            hdrs = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            if hdrs.get("sec-websocket-accept") != expected:
+                raise CdpError("bad websocket accept")
+        except BaseException:
+            sock.close()
+            raise
+        return cls(sock)
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self._sock.close()
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        key = os.urandom(4)
+        self._sock.sendall(head + key + _mask(payload, key))
+
+    def send_text(self, text: str) -> None:
+        data = text.encode("utf-8")
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise CdpError("message too large")
+        self._send_frame(0x1, data)
+
+    def recv_text(self) -> str:
+        msg = bytearray()
+        started = False
+        while True:
+            b1, b2 = _recv_exact(self._sock, 2)
+            fin, opcode = bool(b1 & 0x80), b1 & 0x0F
+            masked, n = bool(b2 & 0x80), b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", _recv_exact(self._sock, 2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", _recv_exact(self._sock, 8))[0]
+            if n > MAX_MESSAGE_BYTES or len(msg) + n > MAX_MESSAGE_BYTES:
+                raise CdpError("message too large")
+            key = _recv_exact(self._sock, 4) if masked else b""
+            payload = _recv_exact(self._sock, n)
+            if masked:
+                payload = _mask(payload, key)
+            if opcode == 0x8:
+                raise CdpError("connection closed by peer")
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x1 and not started:
+                started = True
+            elif not (opcode == 0x0 and started):
+                raise CdpError("unsupported websocket frame")
+            msg += payload
+            if fin:
+                return msg.decode("utf-8")
+
+
+def _call(cfg: Any, target_id: str, calls: list[tuple[str, dict]], timeout: float = 5) -> list[dict]:
+    """Run CDP commands in order on one target; returns the `result` of each."""
+    if not isinstance(target_id, str) or not _ID_RE.match(target_id):
+        raise CdpError("invalid target id")
+    port = _port(cfg)
+    target = next((d for d in _raw_targets(cfg, timeout) if d.get("id") == target_id), None)
+    if target is None:
+        raise CdpError("target not found")
+    ws = _WebSocket.connect(str(target.get("webSocketDebuggerUrl", "")), port, timeout)
+    try:
+        results = []
+        for i, (method, params) in enumerate(calls, start=1):
+            ws.send_text(json.dumps({"id": i, "method": method, "params": params}))
+            while True:
+                msg = json.loads(ws.recv_text())
+                if msg.get("id") != i:
+                    continue  # event or unrelated
+                if "error" in msg:
+                    raise CdpError(str(msg["error"]))
+                results.append(msg.get("result") or {})
+                break
+        return results
+    finally:
+        ws.close()
+
+
+def _eval_value(cfg: Any, target_id: str, expression: str) -> Any:
+    res = _call(
+        cfg,
+        target_id,
+        [("Runtime.evaluate", {"expression": expression, "returnByValue": True})],
+    )[0]
+    if "exceptionDetails" in res:
+        raise CdpError("script exception")
+    return (res.get("result") or {}).get("value")
+
+
+# ---------------------------------------------------------------- operations
+
+def get_page_text(cfg: Any, target_id: str, max_chars: int = 8000) -> str:
+    try:
+        val = _eval_value(cfg, target_id, "document.body ? document.body.innerText : ''")
+    except (OSError, ValueError, CdpError) as exc:
+        log.debug("cdp get_page_text failed: %s", exc)
+        return ""
+    return val[: max(0, max_chars)] if isinstance(val, str) else ""
+
+
+def click_selector(cfg: Any, target_id: str, css_selector: str) -> bool:
+    expr = (
+        f"(()=>{{const e=document.querySelector({json.dumps(css_selector)});"
+        "if(!e)return false;e.click();return true}})()"
+    )
+    try:
+        return _eval_value(cfg, target_id, expr) is True
+    except (OSError, ValueError, CdpError) as exc:
+        log.debug("cdp click_selector failed: %s", exc)
+        return False
+
+
+def type_into_selector(cfg: Any, target_id: str, css_selector: str, text: str) -> bool:
+    focus = (
+        f"(()=>{{const e=document.querySelector({json.dumps(css_selector)});"
+        "if(!e)return false;e.focus();return document.activeElement===e}})()"
+    )
+    try:
+        res = _call(
+            cfg,
+            target_id,
+            [
+                ("Runtime.evaluate", {"expression": focus, "returnByValue": True}),
+                ("Input.insertText", {"text": text}),
+            ],
+        )
+    except (OSError, ValueError, CdpError) as exc:
+        log.debug("cdp type_into_selector failed: %s", exc)
+        return False
+    return (res[0].get("result") or {}).get("value") is True
+
+
+# ---------------------------------------------------------------- launching
+
+def _app_path(exe: str) -> str | None:
+    """Look up an executable in the App Paths registry keys."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    sub = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, sub) as key:
+                value, _ = winreg.QueryValueEx(key, "")
+        except OSError:
+            continue
+        if isinstance(value, str) and os.path.isfile(value):
+            return value
+    return None
+
+
+def build_launch_argv(exe_path: str, cfg: Any) -> list[str]:
+    return [
+        exe_path,
+        f"--remote-debugging-port={_port(cfg)}",
+        f"--remote-debugging-address={LOCAL_HOST}",
+        f"--user-data-dir={app_dir() / 'cdp-profile'}",
+    ]
+
+
+def launch_with_debug_port(browser: str, cfg: Any) -> tuple[bool, str]:
+    """Start a browser with a debug port. Call ONLY from an explicit user action in settings."""
+    exe = _BROWSER_EXES.get(str(browser).lower())
+    if exe is None:
+        return False, t("cdp.launch.unknown_browser")
+    try:
+        port = _port(cfg)
+    except CdpError:
+        return False, t("cdp.launch.bad_port")
+    path = _app_path(exe)
+    if not path:
+        return False, t("cdp.launch.not_found", browser=browser)
+    try:
+        argv = build_launch_argv(path, cfg)
+        subprocess.Popen(argv, close_fds=True)
+    except (OSError, ValueError) as exc:
+        log.warning("cdp launch failed: %s", exc)
+        return False, t("cdp.launch.failed", browser=browser)
+    return True, t("cdp.launch.ok", browser=browser, port=port)
+
+
+# ---------------------------------------------------------------- MCP tool metadata
+
+_TARGET = {"type": "string", "description": "id вкладки з BrowserTabs"}
+
+CDP_TOOLS: list[dict] = [
+    {
+        "name": "BrowserTabs",
+        "description": (
+            "Показати відкриті вкладки браузера (id, заголовок, адреса). "
+            "Працює лише з браузером, запущеним з портом налагодження."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "BrowserText",
+        "description": "Отримати видимий текст вкладки браузера за її id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_id": _TARGET,
+                "max_chars": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 8000},
+            },
+            "required": ["target_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "BrowserClick",
+        "description": "Клікнути елемент вкладки браузера за CSS-селектором.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_id": _TARGET,
+                "css_selector": {"type": "string", "description": "CSS-селектор елемента"},
+            },
+            "required": ["target_id", "css_selector"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "BrowserType",
+        "description": "Ввести текст в елемент вкладки браузера (за CSS-селектором).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_id": _TARGET,
+                "css_selector": {"type": "string", "description": "CSS-селектор поля вводу"},
+                "text": {"type": "string", "description": "Текст для введення"},
+            },
+            "required": ["target_id", "css_selector", "text"],
+            "additionalProperties": False,
+        },
+    },
+]

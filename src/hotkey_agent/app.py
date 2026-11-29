@@ -192,7 +192,8 @@ class App(QObject):
         from hotkey_agent.win32.input_hooks import InputHookThread
 
         def ignore_point(x: int, y: int) -> bool:
-            return any(l <= x < r and tp <= y < b for (l, tp, r, b) in self.island.interactive_rects_snapshot())
+            return any(left <= x < right and top <= y < bottom
+                       for (left, top, right, bottom) in self.island.interactive_rects_snapshot())
 
         self.hooks = InputHookThread(lambda _kind: self.pause.on_real_input(), ignore_point=ignore_point,
                                      ignore_keyboard=lambda: self.keys_for_island)

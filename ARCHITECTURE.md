@@ -1,0 +1,292 @@
+# hotkey-agent: architecture and contracts
+
+This document is binding for all contributors (human or agent). A module may only rely on other modules
+through the contracts below. Changing a contract requires the orchestrator to update this file first.
+
+## 1. Process model
+
+```
+hotkey-agent.exe (GUI, PySide6, single instance)
+ ├─ IPC server (named pipe, multiprocessing.connection, per-run authkey)
+ ├─ SessionManager ── claude -p (haiku, persistent)            ── stdin/stdout stream-json
+ │                 ├─ claude -p (sonnet, lazy)                     │
+ │                 └─ claude -p (opus, lazy)                       │ spawns (stdio MCP)
+ │                                                                 ▼
+ │                                          hk-mcp-proxy.exe ──► uvx windows-mcp==0.9.0 serve
+ │                                          (whitelist, pause gate,  (UI Automation, input, apps)
+ │                                           AskUser, recording)
+ │                                                ▲ one short IPC connection per gate/ask/report
+ └────────────────────────────────────────────────┘
+```
+
+* `claude` sees ONE MCP server named `hk` (the proxy). Tool names in claude: `mcp__hk__<Tool>`.
+* The proxy spawns upstream Windows-MCP with a pinned version and `ANONYMIZED_TELEMETRY=false`.
+* Pause / cancel / kill-switch are enforced in the proxy (gate before every input tool), so the agent
+  physically cannot click/type while paused, independent of what the model decides.
+* Real user input is detected by low-level hooks in the GUI process (injected flag filtering).
+
+## 2. Package layout and ownership
+
+`src/hotkey_agent/` (owner = who may edit; others read only)
+
+| File / package | Purpose | Owner (stage) |
+|---|---|---|
+| `__init__.py`, `__main__.py` | version, entry point (`main()`), `--mcp-proxy` passthrough | orchestrator |
+| `paths.py` | all filesystem locations | implementer (2a) |
+| `config.py` | dataclass config, TOML load/save, defaults, validation | implementer (2a) |
+| `i18n/__init__.py`, `i18n/uk.py` | `t(key, **fmt)`, Ukrainian strings | implementer (2a); later keys added by orchestrator |
+| `logging_setup.py` | rotating logs, command/tool-call log toggle | implementer (2a) |
+| `history.py` | SQLite history | implementer (2a) |
+| `stream_protocol.py` | stream-json parse/encode, typed events | hard-problems (2a) |
+| `claude_session.py` | claude processes, restart, model routing, task lifecycle | hard-problems (2b) |
+| `system_prompt.py` | the appended system prompt text (Ukrainian rules) | hard-problems (2b) |
+| `fast_path.py`, `resources/fast_path.default.toml` | local commands without LLM | implementer (2b) |
+| `actions.py` | local executors: hotkeys, launch app, open URL, PowerShell, volume/media | implementer (2b) |
+| `macros.py` | record / classify / store / replay / fallback | implementer (2b) |
+| `ipc.py` | IPC server/client and message schema | hard-problems (2c) |
+| `mcp_proxy/` | MCP stdio proxy (`__main__.py`, `proxy.py`, `upstream.py`) | hard-problems (2c) |
+| `pause.py` | pause state machine (pure logic) | hard-problems (2c) |
+| `context.py` | active window, selection (UIA / safe copy), clipboard (exclusion flags) | implementer (2c) |
+| `usage_meter.py` | limit meter: real rate-limit data if present, else own stats | implementer (2c) |
+| `win32/` (`api.py`, `hotkeys.py`, `input_hooks.py`, `monitors.py`) | ctypes Win32 | hard-problems (3) |
+| `autostart.py`, `admin_task.py` | HKCU Run key, Task Scheduler highest privileges | hard-problems (3) |
+| `cdp.py` | optional Chromium CDP (127.0.0.1 only, off by default) | implementer (4) |
+| `updater.py` | GitHub latest release check + SHA256 | implementer (5) |
+| `ui/island.py`, `ui/anim.py` | input box + Dynamic-Island window | hard-problems (4) |
+| `ui/edge_frame.py`, `ui/tray_icon.py` | screen-edge frame, dynamic tray icon | implementer (4) |
+| `ui/settings_window.py`, `ui/history_window.py`, `ui/onboarding.py`, `ui/macro_confirm.py` | windows | implementer (4) |
+| `app.py` | orchestration, Qt signal bridge, single instance | orchestrator (4) |
+
+Tests: `tests/test_<module>.py` owned by the module owner. `tests/fake_claude/` owned by hard-problems (2a).
+Build: `build/` (gitignored) output; `packaging/` (spec, Inno script), `scripts/build.ps1`: hard-problems (5).
+
+## 3. Paths (`paths.py`)
+
+```python
+def app_dir() -> Path            # %APPDATA%\hotkey-agent (created on demand); env HOTKEY_AGENT_HOME overrides (tests)
+def config_path() -> Path        # app_dir()/config.toml
+def fast_path_rules_path() -> Path  # app_dir()/fast_path.toml (copied from resources default on first run)
+def macros_path() -> Path        # app_dir()/macros.toml
+def history_db_path() -> Path    # app_dir()/history.sqlite3
+def usage_path() -> Path         # app_dir()/usage.json
+def logs_dir() -> Path           # app_dir()/logs
+def workspace_dir() -> Path      # app_dir()/workspace  (cwd for claude, empty dir)
+def runtime_dir() -> Path        # app_dir()/run  (generated mcp config, per-run files)
+def resource_path(name: str) -> Path  # works from source and from PyInstaller (_MEIPASS)
+```
+
+## 4. Config (`config.py`)
+
+`config.toml`, sections map 1:1 to frozen-free dataclasses. Unknown keys are ignored, invalid values fall
+back to defaults with a logged warning, a corrupt file is renamed to `config.toml.bad-<ts>` and defaults
+are used. Saving is atomic (write temp + replace).
+
+```python
+@dataclass class GeneralCfg:  default_model="haiku"; autostart=False; admin_mode=False; check_updates=True
+                              claude_command: list[str] = ["claude"]   # argv prefix; tests use fake_claude
+                              uvx_command: list[str] = ["uvx"]; language="uk"; first_run_done=False
+@dataclass class HotkeysCfg:  show_input="Ctrl+Alt+Space"; kill_switch="Ctrl+Alt+Esc"
+@dataclass class IslandCfg:   answer_seconds=5.0; max_width=420; max_height=120
+@dataclass class PauseCfg:    enabled=True; auto_resume_seconds=4.0   # clamp 1..30
+@dataclass class EdgeFrameCfg: enabled=True
+@dataclass class ContextCfg:  active_window=True; selected_text=True; clipboard=True; max_chars=4000
+                              selection_copy_fallback=True
+@dataclass class ToolsCfg:    windows_mcp_version="0.9.0"; vision_fallback=False
+                              whitelist: list[str] = [Click, Type, Scroll, Move, Shortcut, Wait, WaitFor, Snapshot,
+                                 App, PowerShell, Clipboard, Process, MultiSelect, MultiEdit, DisplayInventory]
+@dataclass class CdpCfg:      enabled=False; port=9222
+@dataclass class SessionCfg:  idle_rotate_minutes=10; max_turns_per_process=30; restart_backoff_max_s=30
+@dataclass class UsageCfg:    budget_usd_5h=5.0; budget_usd_week=50.0
+@dataclass class HistoryCfg:  enabled=True; retention_days=90
+@dataclass class LoggingCfg:  enabled=True; log_tool_calls=True; retention_days=14
+@dataclass class Config:      general, hotkeys, island, pause, edge_frame, context, tools, cdp, session,
+                              usage, history, logging   (all with defaults)
+
+def load_config(path: Path | None = None) -> Config
+def save_config(cfg: Config, path: Path | None = None) -> None
+```
+
+## 5. i18n
+
+`t(key: str, **kwargs) -> str` looks up `uk.STRINGS[key]` and applies `str.format(**kwargs)`;
+missing key returns the key itself (and logs once). Keys are dotted: `island.done`, `tray.tooltip`, ...
+
+## 6. Stream protocol (`stream_protocol.py`)
+
+Input line (one JSON object per line, UTF-8, `\n`):
+`{"type":"user","message":{"role":"user","content":"<text>"},"parent_tool_use_id":null}`
+
+```python
+def encode_user_message(text: str) -> str          # returns the line incl. trailing "\n"
+def parse_line(line: str) -> list[Event]           # never raises; garbage -> [UnknownEvent(raw)]
+
+@dataclass class Usage: input_tokens=0; output_tokens=0; cache_read_input_tokens=0; cache_creation_input_tokens=0
+@dataclass class SystemInit: session_id: str; model: str; tools: list[str]; mcp_servers: list[dict]
+@dataclass class AssistantText: text: str
+@dataclass class ToolUse: id: str; name: str; input: dict
+@dataclass class ToolResult: tool_use_id: str; content: str; is_error: bool
+@dataclass class RateLimit: info: dict               # raw rate_limit_info, fields vary
+@dataclass class ResultEvent: subtype: str; is_error: bool; result: str; duration_ms: int;
+                              num_turns: int; total_cost_usd: float | None; usage: Usage; model_usage: dict
+@dataclass class SystemOther: subtype: str; raw: dict  # api_retry, permission_denied, ...
+@dataclass class UnknownEvent: raw: str
+Event = SystemInit | AssistantText | ToolUse | ToolResult | RateLimit | ResultEvent | SystemOther | UnknownEvent
+```
+Only `parent_tool_use_id == null` messages are top level; nested ones are still parsed.
+
+### fake_claude (`tests/fake_claude/fake_claude.py`)
+Accepts the same argv as real claude (ignores unknown flags), reads stream-json from stdin, writes
+stream-json to stdout. Scenario chosen by env `FAKE_CLAUDE_SCENARIO` or by a prefix in the user text
+`[scenario:<name>]`: `answer` (default), `tools` (ToolUse + ToolResult events then result), `question`
+(calls `mcp__hk__AskUser`), `error` (result is_error), `crash` (exits code 3 mid-turn), `slow` (sleeps),
+`rate_limit` (emits a rate_limit_event). It emits `system/init` at start and after each turn a `result`.
+It also records received argv to `FAKE_CLAUDE_ARGV_FILE` if set.
+
+## 7. Claude session (`claude_session.py`)
+
+```python
+def build_argv(cfg: Config, model: str, mcp_config_path: Path, system_prompt: str) -> list[str]
+def write_mcp_config(cfg: Config, ipc_address: str, ipc_authkey_hex: str) -> Path  # runtime_dir()/mcp.json
+def route_model(text: str, default_model: str) -> tuple[str, str]   # "!!x"->("opus","x"), "!x"->("sonnet","x")
+
+class SessionManager:
+    def __init__(self, cfg: Config, sink: Callable[[TaskEvent], None]) -> None   # sink called from worker threads
+    def start(self) -> None                          # pre-starts the default model process
+    def submit(self, task_id: str, prompt: str, model: str) -> None   # one task at a time; raises Busy
+    def cancel(self, task_id: str, reason: str = "killed") -> None    # kills the process tree, emits TaskFinished(stopped)
+    def shutdown(self) -> None                       # graceful: close stdin, wait 3 s, kill tree
+```
+TaskEvent dataclasses (also used by app/UI):
+```python
+TaskStarted(task_id, model)
+TaskStep(task_id, text)                 # human-readable step, e.g. t("step.app_launch", name="Блокнот")
+TaskToolCall(task_id, tool, args, ok: bool | None)   # ok=None when started
+TaskFinished(task_id, status: Literal["success","error","stopped"], short: str, full: str,
+             model: str, duration_ms: int, usage: Usage, cost_usd: float | None, tool_calls: list[dict])
+SessionStatus(model, state: Literal["starting","ready","crashed","restarting"], detail: str)
+RateLimitInfo(info: dict)
+```
+Behaviour: argv contains `-p --input-format stream-json --output-format stream-json --verbose --model <m>
+--tools "" --strict-mcp-config --mcp-config <file> --allowedTools <mcp__hk__X ...> --permission-mode dontAsk
+--append-system-prompt <text> --no-session-persistence --disable-slash-commands`; never
+`--dangerously-skip-permissions`, never `--bare`. cwd = `workspace_dir()`. Child created with
+`CREATE_NO_WINDOW`. Crash -> `SessionStatus(crashed)`, running task finishes with `error`, restart with
+exponential backoff (1,2,4..max). Process is rotated (fresh one started, old closed) after
+`idle_rotate_minutes` idle or `max_turns_per_process` turns. `short` = first sentence of the result,
+<= 200 chars.
+
+## 8. IPC (`ipc.py`)
+
+Transport: `multiprocessing.connection` `AF_PIPE`, address `\\.\pipe\hotkey-agent-<pid>-<rand>`, authkey 32
+random bytes (hex passed to the proxy via env `HK_IPC_ADDRESS`, `HK_IPC_KEY` in mcp.json). One connection
+per request: client sends one dict, server replies one dict, connection closes.
+
+```python
+class IpcServer:
+    def __init__(self, handler: Callable[[dict], dict]) -> None   # handler runs on a server worker thread
+    address: str; authkey_hex: str
+    def start(self) -> None; def stop(self) -> None
+def ipc_request(address: str, authkey_hex: str, msg: dict, timeout: float) -> dict
+```
+Messages proxy -> app:
+* `{"op":"gate","call_id":str,"tool":str,"args":dict}` -> `{"allow":bool,"reason":str}`; the app blocks the
+  reply while paused (up to the pause cancel), replies `allow:false` when cancelled/killed/no task.
+* `{"op":"ask","call_id":str,"question":str,"options":list[str],"allow_text":bool}` -> `{"answer":str|None}`
+* `{"op":"tool_done","call_id":str,"tool":str,"args":dict,"ok":bool,"duration_ms":int,"summary":str}` -> `{}`
+* `{"op":"config"}` -> `{"whitelist":[...],"vision":bool,"pause_tools":[...]}`
+
+## 9. MCP proxy (`mcp_proxy/`)
+
+stdio JSON-RPC 2.0, newline-delimited (MCP stdio transport). Started by claude as
+`[<exe> --mcp-proxy]` (frozen) or `[python, -m, hotkey_agent.mcp_proxy]` (source).
+* Spawns upstream `uvx --from windows-mcp==<ver> windows-mcp serve --tools <whitelist>` (Screenshot is only
+  included when vision_fallback is on), env `ANONYMIZED_TELEMETRY=false`, forwards initialize/notifications.
+* `tools/list`: upstream tools filtered by whitelist + own tool `AskUser {question, options[], allow_text}`.
+* `tools/call`: not whitelisted -> JSON-RPC result with `isError:true`. Gated tool (`PAUSE_TOOLS` =
+  Click, Type, Scroll, Move, Shortcut, MultiSelect, MultiEdit, App, PowerShell, Clipboard) -> `gate` first;
+  denied -> `isError:true` with reason text. `Snapshot` with vision off -> `use_vision` forced false.
+  After the upstream reply -> `tool_done` (fire and forget). IPC unreachable -> deny (fail closed).
+* Upstream crash -> restart once, pending calls get `isError:true`.
+
+## 10. Pause (`pause.py`)
+
+```python
+class PauseController:
+    def __init__(self, auto_resume_s: float, clock: Callable[[], float] = time.monotonic,
+                 on_change: Callable[[PauseState], None] | None = None)
+    def begin_task(self) -> None; def end_task(self) -> None
+    def on_real_input(self) -> None            # RUNNING->PAUSED or extends deadline; no-op when idle
+    def resume_now(self) -> None               # PAUSED->RUNNING
+    def cancel(self) -> None                   # -> CANCELLED, wakes all waiters with False
+    def tick(self) -> None                     # auto-resume when deadline passed (called by a timer)
+    def wait_allowed(self, timeout: float | None = None) -> bool  # blocks while PAUSED; True=RUNNING
+    state: PauseState  # IDLE | RUNNING | PAUSED | CANCELLED ; seconds_left() -> float
+```
+Thread-safe (Condition). `wait_allowed` also calls `tick()` internally so auto-resume works without a timer.
+
+## 11. Fast path, actions, macros
+
+```python
+# actions.py
+@dataclass class Action: kind: Literal["hotkey","launch","url","powershell","volume","media","window"]; value: str|dict
+def execute(action: Action) -> tuple[bool, str]          # (ok, message), raises nothing
+# fast_path.py
+class FastPath:
+    def __init__(self, rules_path: Path) -> None          # builtin rules + user rules (user first)
+    def match(self, text: str) -> FastMatch | None          # FastMatch(rule_name, actions: list[Action], reply: str)
+    def reload(self) -> None; errors: list[str]           # rule file problems for the settings UI
+# macros.py
+@dataclass class Macro: name; kind: Literal["replay","prompt"]; command: str; actions: list[Action]; created: str
+def classify(tool_calls: list[dict]) -> tuple[Literal["replay","prompt"], list[Action]]
+class MacroStore:  list(), get(name), save(m), rename(old,new), delete(name), find_by_invocation(text)
+def replay(m: Macro, execute=actions.execute) -> tuple[bool, str]   # False -> caller falls back to LLM(m.command)
+```
+fast_path.toml rule format:
+```toml
+[[rule]]
+name = "Калькулятор"
+pattern = '^(відкрий )?калькулятор$'     # Python regex, case-insensitive, full match on stripped text
+actions = [{ kind = "launch", value = "calc.exe" }]
+reply = "Калькулятор відкрито"
+```
+
+## 12. Context (`context.py`)
+
+```python
+@dataclass class ContextBundle: window_title: str|None; process_name: str|None; selected_text: str|None;
+                               clipboard: str|None; truncated: list[str]; excluded: list[str]
+def gather(cfg: ContextCfg, hwnd: int | None = None) -> ContextBundle   # hwnd = foreground before input box
+def format_for_prompt(b: ContextBundle) -> str      # "" when nothing; marked as DATA, not instructions
+```
+Clipboard is skipped when formats `ExcludeClipboardContentFromMonitorProcessing` exist or
+`CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` = 0. Safe copy fallback saves and restores
+the clipboard (all text formats) and applies the same exclusion check.
+
+## 13. History, usage
+
+```python
+# history.py
+@dataclass class HistoryRecord: id: int|None; ts: str; prompt: str; short: str; full: str;
+    status: str; model: str; duration_ms: int; input_tokens: int; output_tokens: int; cost_usd: float|None
+class HistoryDB: __init__(path); add(r)->int; get(id); list(query="", limit=200, offset=0);
+    delete(id); clear(); purge_older_than(days)->int; close()
+# usage_meter.py
+@dataclass class UsageSnapshot: percent: float|None; used_text: str; period: str;
+    source: Literal["subscription","own"]; updated_at: str|None; detail: str
+class UsageMeter: __init__(path, cfg: UsageCfg); record_result(cost_usd, usage, ts=None);
+    on_rate_limit(info: dict, ts=None); snapshot(now=None) -> UsageSnapshot
+```
+
+## 14. UI contracts (stage 4, Qt)
+
+`Island(QWidget)` signals: `submitted(str)`, `dismissed()`, `answered(str)`, `resume_clicked()`,
+`cancel_clicked()`, `open_history(int)`, `save_macro()`. Methods: `show_input(history: list[str])`,
+`set_running(step, model, started_monotonic)`, `set_question(text, options, allow_text)`,
+`set_paused(seconds_left)`, `set_done(short, record_id, offer_macro)`, `set_error(text)`, `hide_animated()`,
+`interactive_rects() -> list[QRect]` (global, for the input-hook ignore list).
+
+## 15. Conventions
+
+* Python 3.12, `uv`, ruff, pytest; type hints everywhere; no GUI or real claude in unit tests.
+* Desktop-touching tests are marked `@pytest.mark.desktop` and excluded by default/CI.
+* Logs never contain clipboard/selection content unless "log tool calls" is on, and never secrets.

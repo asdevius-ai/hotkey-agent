@@ -39,6 +39,7 @@ from hotkey_agent import cdp, macros
 from hotkey_agent.config import Config
 from hotkey_agent.i18n import t
 from hotkey_agent.macros import MacroStore
+from hotkey_agent.ui import style
 from hotkey_agent.win32.hotkeys import parse_hotkey
 
 MODELS = ("haiku", "sonnet", "opus")
@@ -109,14 +110,14 @@ def _warning_box(text: str) -> QLabel:
     lab = QLabel(text)
     lab.setWordWrap(True)
     lab.setFrameShape(QFrame.Shape.StyledPanel)
-    lab.setStyleSheet("QLabel { background: #fff4d6; color: #5c3b00; border: 1px solid #e0a800; padding: 8px; }")
+    style.set_role(lab, "warning")
     return lab
 
 
 def _note(text: str) -> QLabel:
     lab = QLabel(text)
     lab.setWordWrap(True)
-    lab.setStyleSheet("QLabel { color: #666; }")
+    style.set_role(lab, "muted")
     return lab
 
 
@@ -149,6 +150,7 @@ class SettingsWindow(QDialog):
         self._macros = macro_store
         self.setWindowTitle(t("settings.title"))
         self.resize(780, 520)
+        style.apply(self)
 
         self._list = QListWidget()
         self._list.setFixedWidth(200)
@@ -162,11 +164,12 @@ class SettingsWindow(QDialog):
         self.save_button = QPushButton(t("common.save"))
         self.cancel_button = QPushButton(t("common.cancel"))
         self.save_button.setDefault(True)
+        style.mark_primary(self.save_button)
         self.save_button.clicked.connect(self._on_save)
         self.cancel_button.clicked.connect(self.reject)
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
-        self.error_label.setStyleSheet("QLabel { color: #b00020; }")
+        style.set_role(self.error_label, "error")
         self.error_label.hide()
 
         buttons = QHBoxLayout()
@@ -176,7 +179,11 @@ class SettingsWindow(QDialog):
         body = QHBoxLayout()
         body.addWidget(self._list)
         body.addWidget(self._stack, 1)
+        body.setSpacing(style.SPACING)
+        buttons.setSpacing(style.SPACING)
         root = QVBoxLayout(self)
+        root.setContentsMargins(style.MARGIN, style.MARGIN, style.MARGIN, style.MARGIN)
+        root.setSpacing(style.SPACING)
         root.addLayout(body, 1)
         root.addLayout(buttons)
 
@@ -211,7 +218,7 @@ class SettingsWindow(QDialog):
         self.kill_switch_error = QLabel()
         for lab in (self.show_input_error, self.kill_switch_error):
             lab.setWordWrap(True)
-            lab.setStyleSheet("QLabel { color: #b00020; }")
+            style.set_role(lab, "error")
             lab.hide()
         return self._wrap(
             QLabel(t("settings.hotkeys.show_input")), self.show_input_edit, self.show_input_error,

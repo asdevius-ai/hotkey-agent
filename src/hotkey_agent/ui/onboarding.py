@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from hotkey_agent.claude_session import resolve_claude_command
 from hotkey_agent.config import Config
 from hotkey_agent.i18n import t
+from hotkey_agent.ui import style, theme
 
 log = logging.getLogger(__name__)
 
@@ -165,16 +166,20 @@ class OnboardingDialog(QDialog):
         self._cfg = cfg
         self.setWindowTitle(t("onboarding.title"))
         self.setMinimumWidth(520)
+        style.apply(self)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(style.MARGIN, style.MARGIN, style.MARGIN, style.MARGIN)
+        layout.setSpacing(style.SPACING)
         layout.addWidget(QLabel(t("onboarding.intro")))
 
         self._rows: list[dict] = []
         for key in CHECK_KEYS:
             icon = QLabel("…")
             title = QLabel(_title(key))
-            title.setStyleSheet("font-weight: bold;")
+            style.set_role(title, "title")
             message = QLabel(t("onboarding.checking"))
             message.setWordWrap(True)
+            style.set_role(message, "muted")
             copy_btn = QPushButton(t("onboarding.copy_command"))
             copy_btn.setVisible(False)
             row = {"icon": icon, "title": title, "message": message, "copy": copy_btn, "fix": ""}
@@ -195,6 +200,7 @@ class OnboardingDialog(QDialog):
         self.recheck_button.clicked.connect(self._on_recheck)
         self.done_button = QPushButton(t("onboarding.done"))
         self.done_button.clicked.connect(self.accept)
+        style.mark_primary(self.done_button)
         bottom.addWidget(self.recheck_button)
         bottom.addStretch(1)
         bottom.addWidget(self.done_button)
@@ -217,7 +223,7 @@ class OnboardingDialog(QDialog):
     def set_results(self, results: list[CheckResult]) -> None:
         for row, res in zip(self._rows, results, strict=False):
             row["icon"].setText("✔" if res.ok else "✘")
-            row["icon"].setStyleSheet("color: #2e7d32;" if res.ok else "color: #b00020;")
+            row["icon"].setStyleSheet(f"color: {theme.SUCCESS if res.ok else theme.ERROR};")
             row["title"].setText(res.name)
             row["message"].setText(res.message)
             row["fix"] = res.fix

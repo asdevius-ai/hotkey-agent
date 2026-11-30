@@ -1137,6 +1137,9 @@ def test_chunked_type_stops_on_kill(app: App, inproc, tmp_path, monkeypatch, no_
 
 
 def test_multiedit_gates_every_field(app: App, inproc, tmp_path, monkeypatch, no_shell) -> None:
+    cfg = Config()
+    cfg.tools.whitelist = [*cfg.tools.whitelist, "MultiEdit"]  # not in the default set any more
+    app.ctl.set_config(cfg)
     app.ctl.begin_task("t1")
     proxy = inproc()
     fields = [[1, 2, "один"], [3, 4, "два"], [5, 6, "три"]]

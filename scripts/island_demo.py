@@ -7,7 +7,9 @@ Shows real windows on the desktop; it does not click or type anything. Not shipp
     uv run python scripts/island_demo.py --once          # one cycle, then exit
 
 The input box appears first: type something and press Enter (or wait 6 s), Esc hides it.
-Signals are printed to the console.
+Signals are printed to the console. The cycle also replays the "stale running view" regression:
+a result with the "Зберегти як макрос" offer auto-hides, the input box opens again with a long prompt and
+the running view must show only the current step (elided at the right), no old button, no prompt.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from hotkey_agent.config import IslandCfg
+from hotkey_agent.i18n import t
 from hotkey_agent.ui import anim
 from hotkey_agent.ui.island import Island, IslandState
 
@@ -51,6 +54,14 @@ def main(argv: list[str]) -> int:
     def running(step: str) -> None:
         island.set_running(step, "haiku", started)
 
+    def reopen_with_long_prompt() -> None:
+        island.show_input(["відкрий калькулятор"])
+        island._edit.setText("відкрий калькулятор і порахуй 12345 помножити на 678 і покажи результат")
+
+    def submit_if_input() -> None:
+        if island.state is IslandState.INPUT:
+            island._submit()
+
     at(0.0, lambda: island.show_input(["відкрий калькулятор", "яка погода", "відкрий блокнот"]))
     at(6.0, lambda: running("Думаю…") if island.state is IslandState.INPUT else None)
     at(2.0, lambda: island.set_step("Відкриваю Блокнот…"))
@@ -65,7 +76,14 @@ def main(argv: list[str]) -> int:
     at(5.0, lambda: running("Продовжую"))
     at(2.0, lambda: island.set_done("Блокнот відкрито, текст надруковано і файл збережено на робочому "
                                     "столі як чернетка.txt — можна перевіряти.", 1, True))
-    at(7.0, lambda: island.set_error("Не вдалося знайти вікно Блокнота"))
+    # regression: the done view auto-hides (answer_seconds), then a new task starts
+    at(island._cfg.answer_seconds + 1.5, reopen_with_long_prompt)
+    at(2.5, submit_if_input)
+    at(1.0, lambda: running("Відкриваю Калькулятор і рахую 12345 × 678 у вікні з дуже довгою назвою"))
+    at(3.0, lambda: island.set_paused(0.0, title=t("island.tray_paused"), countdown=False))
+    at(3.0, lambda: running("Продовжую"))
+    at(2.0, lambda: island.set_done("Результат: 8 369 910", 2, False))
+    at(4.0, lambda: island.set_error("Не вдалося знайти вікно Блокнота"))
     at(6.0, lambda: island.set_error("Зупинено", stopped=True))
     at(6.0, None)   # end of cycle
 

@@ -2,7 +2,8 @@
 
 One frameless, translucent, always-on-top top-level window that is exactly the size of the painted
 shape: the input field (phase INPUT) morphs into the island (RUNNING / QUESTION / CONFIRM / PAUSED /
-DONE / ERROR) by animating geometry, corner radius and a two-phase content cross-fade.
+DONE / ERROR) by animating geometry (slight OutBack spring), corner radius and a two-phase content
+cross-fade. Colours, radii, font and timings come from :mod:`hotkey_agent.ui.theme`.
 
 Design decisions (verified facts in brackets):
 
@@ -16,8 +17,8 @@ Design decisions (verified facts in brackets):
   && hasAlpha && hasNoNativeFrame`` -> ``UpdateLayeredWindowIndirect``) and Windows lets mouse messages
   through pixels whose alpha is 0 (MS docs "Layered Windows"), so the transparent corners pass clicks
   to the window below. WM_NCHITTEST/HTTRANSPARENT is NOT used: it only forwards to windows of the same
-  thread. Consequence: no outer drop shadow (shadow pixels would catch clicks); depth comes from a
-  subtle edge stroke instead.
+  thread. Consequence: no outer drop shadow or glow (those pixels would catch clicks); depth comes from
+  a 1 px edge stroke instead, the focus ring is drawn on that edge.
 * Focus: WS_EX_NOACTIVATE (``window_style.set_noactivate``) is applied when the native window is created
   and stays on, so clicks on the island never steal focus. Phases that need the keyboard (the input
   box; the answer field after the user clicks it) activate the window programmatically with
@@ -27,6 +28,15 @@ Design decisions (verified facts in brackets):
   Alt+Tab entry. ``Qt.WindowDoesNotAcceptFocus`` is not used on the top-level: Qt maps it to the same
   style at creation but refuses ``requestActivate`` for such windows, which the input phase needs.
   When the keyboard phase ends, the previously active window gets the foreground back.
+* Child-widget visibility is always set EXPLICITLY (``isHidden()``), never judged by ``isVisible()``:
+  ``isVisible()`` is False for every child while the top-level is hidden, so a "hide what is visible"
+  rule silently skipped the controls of the previous state whenever a state was laid out before the
+  window was shown again (the stale "Зберегти як макрос" button and the input line edit, scrolled to
+  its end so the prompt looked clipped on the left, reappeared on top of the running view). Hiding the
+  window also resets every control and the shown view.
+* Motion: everything runs on Qt's animation timer only while something moves (no idle timers except the
+  1 s running timer / pause countdown tick). Reduce motion (Windows "Show animations" off) makes every
+  duration 0 and the running indicator static.
 * Win32 calls are made only on the real "windows" Qt platform (skipped under ``offscreen`` in tests).
 """
 
@@ -40,7 +50,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -62,50 +72,56 @@ from PySide6.QtWidgets import QAbstractButton, QGraphicsOpacityEffect, QLineEdit
 
 from hotkey_agent.config import IslandCfg
 from hotkey_agent.i18n import t
-from hotkey_agent.ui import anim
+from hotkey_agent.ui import anim, theme
 
 log = logging.getLogger(__name__)
 
 Rect = tuple[int, int, int, int]   # (left, top, right, bottom), physical px, right/bottom exclusive
 
 # ---- geometry (logical px) ----
-PAD_X = 14
-PAD_Y = 10
+PAD_X = 16
+PAD_Y = 12
+PAD_Y_COMPACT = 8       # one-glance states (running, paused)
 ICON = 20
-GAP = 10
+GAP = 12
 BTN_H = 28
-BTN_GAP = 6
+BTN_GAP = 8
 ROW_GAP = 8
 TOP_MARGIN = 12
-INPUT_H = 48
-INPUT_RADIUS = 14.0
-RUNNING_W = 340
-COMPACT_H = 52
+INPUT_H = 52
+EDIT_H = 30
+RUNNING_W = 360
+COMPACT_H = 56
 PAUSED_H = 56
-EXPANDED_RADIUS = 18.0
+PILL_PAD_X = 8
+INPUT_RADIUS = float(theme.RADIUS_INPUT)
+ISLAND_RADIUS = float(theme.RADIUS_ISLAND)
 MIN_W = 160
 MIN_H = 40
 LEAVE_GRACE_S = 1.5
 QUESTION_MAX_LINES = 3
 CONFIRM_COLLAPSED_LINES = 2
 DONE_MAX_LINES = 2
+APPEAR_SCALE_W = 0.92   # first appearance grows from this fraction of the target size
+APPEAR_SCALE_H = 0.7
+ICON_POP_FROM = 0.8     # done / error icon pop-in scale
 
-# ---- colors (contrast on BG: TEXT ~18:1, TEXT_DIM ~9:1, ACCENT ~10:1) ----
-BG = QColor(16, 16, 18, 238)
-EDGE = QColor(255, 255, 255, 30)
-TEXT = QColor(255, 255, 255)
-TEXT_DIM = QColor(255, 255, 255, 178)
-TRACK = QColor(255, 255, 255, 46)
-ACCENT = QColor(0x4C, 0xC2, 0xFF)
-ON_ACCENT = QColor(0x0B, 0x0B, 0x0C)
-OK_COLOR = QColor(0x6C, 0xCB, 0x5F)
-WARN_COLOR = QColor(0xFC, 0xE1, 0x00)
-ERROR_COLOR = QColor(0xFF, 0x99, 0xA4)
-BTN_BG = QColor(255, 255, 255, 30)
-BTN_BG_HOVER = QColor(255, 255, 255, 52)
-ACCENT_HOVER = QColor(0x7A, 0xD3, 0xFF)
+# ---- colours: theme tokens only (contrast on SURFACE: TEXT ~16:1, TEXT_MUTED ~7:1; SURFACE on ACCENT ~5:1)
+BG = theme.qcolor(theme.SURFACE, theme.SURFACE_ALPHA)
+EDGE = theme.qcolor(theme.SURFACE_BORDER)
+TEXT = theme.qcolor(theme.TEXT)
+TEXT_MUTED = theme.qcolor(theme.TEXT_MUTED)
+TRACK = theme.qcolor(theme.TEXT_MUTED, 64)
+ACCENT = theme.qcolor(theme.ACCENT)
+ACCENT_HOVER = theme.qcolor(theme.ACCENT_HOVER)
+ACCENT_SOFT = theme.qcolor(theme.ACCENT_SOFT)
+RAISED = theme.qcolor(theme.SURFACE_RAISED)
+ON_COLOR = theme.qcolor(theme.SURFACE)          # text / glyphs on ACCENT and on status fills
+SUCCESS = theme.qcolor(theme.SUCCESS)
+WARNING = theme.qcolor(theme.WARNING)
+ERROR = theme.qcolor(theme.ERROR)
 
-FONT_FAMILIES = ["Segoe UI Variable Text", "Segoe UI"]
+FONT_FAMILIES = [theme.FONT_FAMILY, theme.FONT_FALLBACK]
 
 _ELLIPSIS = "…"
 
@@ -236,6 +252,7 @@ class _Text:
     color: QColor
     align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
     key: str = ""          # "timer" / "countdown": text is computed at paint time
+    pill: bool = False     # drawn on a small rounded badge (model name)
 
 
 @dataclass
@@ -257,7 +274,8 @@ class _Layout:
 # --------------------------------------------------------------------------------------------- widgets
 
 class PillButton(QAbstractButton):
-    """Small painted button (no focus: clicking it never moves the keyboard focus)."""
+    """Small painted button (no focus: clicking it never moves the keyboard focus). Hover and press
+    blend the colours over ``theme.ANIM_BUTTON_MS``."""
 
     def __init__(self, text: str, font: QFont, parent: QWidget | None = None,
                  primary: bool = False, link: bool = False) -> None:
@@ -267,50 +285,93 @@ class PillButton(QAbstractButton):
         self._primary = primary
         self._link = link
         self._fm = QFontMetrics(font)
+        if link:   # text only, no background
+            self._bg = self._bg_hover = QColor(Qt.GlobalColor.transparent)
+            self._fg, self._fg_hover = ACCENT, TEXT
+        elif primary:
+            self._bg, self._bg_hover, self._fg, self._fg_hover = ACCENT, ACCENT_HOVER, ON_COLOR, ON_COLOR
+        else:      # secondary: raised fill + 1 px edge (the fill alone is too close to the surface)
+            self._bg, self._bg_hover, self._fg, self._fg_hover = RAISED, EDGE, TEXT, TEXT
+        self._border_pen = QPen(EDGE, 1.0) if not (primary or link) else None
+        self._bg_pressed = QColor(self._bg_hover).darker(115)
+        self._mix_bg, self._mix_bg2, self._mix_fg = QColor(), QColor(), QColor()   # reused per paint
+        self._hover = anim.Blend(self, self.update)
+        self._press = anim.Blend(self, self.update)
+        self.pressed.connect(self._on_pressed)
+        self.released.connect(self._on_released)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
         self.setAccessibleName(text)
 
     def sizeHint(self) -> QSize:
-        return QSize(self._fm.horizontalAdvance(self.text()) + (12 if self._link else 24), BTN_H)
+        return QSize(self._fm.horizontalAdvance(self.text()) + (12 if self._link else 28), BTN_H)
+
+    def _on_pressed(self) -> None:
+        self._press.to(1.0, anim.duration(anim.BUTTON_MS // 2))
+
+    def _on_released(self) -> None:
+        self._press.to(0.0, anim.duration(anim.BUTTON_MS))
+
+    def enterEvent(self, event: QEnterEvent) -> None:
+        self._hover.to(1.0, anim.duration(anim.BUTTON_MS))
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hover.to(0.0, anim.duration(anim.BUTTON_MS))
+        super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._hover.set_now(0.0)     # never reappear in a stale hover / pressed look
+        self._press.set_now(0.0)
+        super().hideEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        hover = self.underMouse() and self.isEnabled()
-        if not self.isEnabled():
+        enabled = self.isEnabled()
+        h = self._hover.value if enabled else 0.0
+        if not enabled:
             p.setOpacity(0.5)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        if self._link:
-            color = TEXT if hover else ACCENT
-        else:
-            bg = (ACCENT_HOVER if hover else ACCENT) if self._primary else (BTN_BG_HOVER if hover else BTN_BG)
-            p.setPen(Qt.PenStyle.NoPen)
+        fg = anim.lerp_color(self._fg, self._fg_hover, h, self._mix_fg)
+        if not self._link:
+            bg = anim.lerp_color(self._bg, self._bg_hover, h, self._mix_bg)
+            if self._press.value > 0.0:
+                bg = anim.lerp_color(bg, self._bg_pressed, self._press.value, self._mix_bg2)
+            r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            rad = min(float(theme.RADIUS_BUTTON), r.height() / 2)
+            if self._border_pen is not None:
+                p.setPen(self._border_pen)
+            else:
+                p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bg)
-            rad = r.height() / 2
             p.drawRoundedRect(r, rad, rad)
-            color = ON_ACCENT if self._primary else TEXT
-        p.setPen(color)
+        p.setPen(fg)
         p.setFont(self.font())
-        pad = 6 if self._link else 10
+        pad = 6 if self._link else 12
         text = self._fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0, self.width() - 2 * pad))
         p.drawText(self.rect().adjusted(pad, 0, -pad, 0), Qt.AlignmentFlag.AlignCenter, text)
         p.end()
 
 
-_EDIT_QSS = ("QLineEdit { background: transparent; border: none; color: #ffffff; padding: 0px;"
-             " selection-background-color: #4cc2ff; selection-color: #0b0b0c; }")
-_ANSWER_QSS = ("QLineEdit { background: rgba(255,255,255,20); border: 1px solid rgba(255,255,255,46);"
-               " border-radius: 8px; color: #ffffff; padding: 0px 8px;"
-               " selection-background-color: #4cc2ff; selection-color: #0b0b0c; }")
+def _edit_qss() -> str:
+    return (f"QLineEdit {{ background: transparent; border: none; color: {theme.TEXT}; padding: 0px;"
+            f" selection-background-color: {theme.ACCENT}; selection-color: {theme.SURFACE}; }}")
+
+
+def _answer_qss() -> str:
+    radius = min(theme.RADIUS_BUTTON, BTN_H // 2)
+    return (f"QLineEdit {{ background: {theme.SURFACE_RAISED}; border: 1px solid {theme.SURFACE_BORDER};"
+            f" border-radius: {radius}px; color: {theme.TEXT}; padding: 0px 10px;"
+            f" selection-background-color: {theme.ACCENT}; selection-color: {theme.SURFACE}; }}"
+            f" QLineEdit:focus {{ border: 1px solid {theme.ACCENT}; }}")
 
 
 def _style_edit(edit: QLineEdit, qss: str) -> None:
     edit.setFrame(False)
     edit.setStyleSheet(qss)
     pal = edit.palette()
-    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(255, 255, 255, 120))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, TEXT_MUTED)
     edit.setPalette(pal)
 
 
@@ -340,19 +401,36 @@ class Island(QWidget):
         self._cfg = cfg or IslandCfg()
         self._native = sys.platform == "win32" and QGuiApplication.platformName() == "windows"
 
-        # fonts / pens (created once)
+        # fonts / metrics / pens / brushes (created once, reused every frame)
         self._f_main = _font(14)
         self._f_title = _font(14, QFont.Weight.DemiBold)
         self._f_small = _font(12)
         self._f_btn = _font(13, QFont.Weight.DemiBold)
         self._f_input = _font(15)
+        self._f_glyph = _font(13, QFont.Weight.Bold)
         self._fm_main = QFontMetrics(self._f_main)
+        self._fm_title = QFontMetrics(self._f_title)
         self._fm_small = QFontMetrics(self._f_small)
         self._lh = self._fm_main.lineSpacing()
-        self._edge_pen = QPen(EDGE, 1.0)
-        self._track_pen = QPen(TRACK, 2.4)
-        self._accent_pen = QPen(ACCENT, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         self._bg_brush = QBrush(BG)
+        self._edge_pen = QPen(EDGE, 1.0)
+        self._focus_pen = QPen(ACCENT, 1.0)
+        self._track_pen = QPen(TRACK, 2.0)
+        self._ring_pen = QPen(WARNING, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        self._glyph_pen = QPen(ON_COLOR, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                               Qt.PenJoinStyle.RoundJoin)
+        self._question_pen = QPen(ACCENT, 2.0)
+        self._stop_pen = QPen(ERROR, 2.0)
+        self._tri_pen = QPen(WARNING, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                             Qt.PenJoinStyle.RoundJoin)
+        self._pulse_color = QColor(ACCENT)
+        self._pulse_pen = QPen(self._pulse_color, 1.6)
+        self._halo_brush = QBrush(theme.qcolor(theme.ACCENT_SOFT, 70))
+        self._pill_pen = QPen(EDGE, 1.0)
+        self._pill_brush = QBrush(RAISED)
+        self._status_brushes = {"accent": QBrush(ACCENT), "success": QBrush(SUCCESS),
+                                "warning": QBrush(WARNING), "error": QBrush(ERROR),
+                                "on": QBrush(ON_COLOR)}
 
         # state
         self._state = IslandState.HIDDEN
@@ -365,6 +443,7 @@ class Island(QWidget):
         self._summary = ""
         self._expanded = False
         self._pause_deadline = 0.0
+        self._pause_total = 1.0
         self._pause_title: str | None = None   # None: t("island.user_interrupted")
         self._pause_countdown = True
         self._done_text = ""
@@ -382,13 +461,14 @@ class Island(QWidget):
         self._auto_fade = False          # the running fade-out was started by the done/error timer
         self._auto_deadline: float | None = None
         self._effect: QGraphicsOpacityEffect | None = None
-        self._spin_static = False
+        self._static = False             # reduce motion: static indicator, no loop
 
         # paint state
         self._layout: _Layout | None = None
         self._shown_view = _View(IslandState.HIDDEN)
         self._radius = INPUT_RADIUS
         self._content_opacity = 1.0
+        self._icon_scale = 1.0
         self._visible_controls: list[QWidget] = []
 
         # thread-safe snapshot for the input hook thread
@@ -401,12 +481,12 @@ class Island(QWidget):
         self._edit = QLineEdit(self._body)
         self._edit.setFont(self._f_input)
         self._edit.setPlaceholderText(t("island.placeholder"))
-        _style_edit(self._edit, _EDIT_QSS)
+        _style_edit(self._edit, _edit_qss())
         self._edit.installEventFilter(self)
         self._answer = QLineEdit(self._body)
         self._answer.setFont(self._f_main)
         self._answer.setPlaceholderText(t("island.answer_placeholder"))
-        _style_edit(self._answer, _ANSWER_QSS)
+        _style_edit(self._answer, _answer_qss())
         self._answer.installEventFilter(self)
         self._btn_send = PillButton(t("island.button.send"), self._f_btn, self._body, primary=True)
         self._btn_yes = PillButton(t("island.button.yes"), self._f_btn, self._body, primary=True)
@@ -432,7 +512,8 @@ class Island(QWidget):
         # animation / timers (idle when nothing moves)
         self._tween = anim.Tween(self, self._on_tween_step, self._on_tween_done)
         self._tw: dict = {}
-        self._spinner = anim.Spinner(self, self._on_spin_frame)
+        self._pop = anim.Tween(self, self._on_pop_step)
+        self._loop = anim.Loop(self, anim.PULSE_MS, self._on_loop_frame)
         self._tick = QTimer(self)
         self._tick.setSingleShot(True)
         self._tick.timeout.connect(self._on_tick)
@@ -496,8 +577,10 @@ class Island(QWidget):
 
     def set_paused(self, seconds_left: float, title: str | None = None, countdown: bool = True) -> None:
         """Pause view. ``title`` replaces "Ви втрутилися — пауза"; ``countdown=False`` hides the
-        "Продовжу через N с" line (a tray pause does not auto-resume)."""
-        self._pause_deadline = time.monotonic() + max(0.0, float(seconds_left))
+        "Продовжу через N с" line and the draining ring (a tray pause does not auto-resume)."""
+        left = max(0.0, float(seconds_left))
+        self._pause_deadline = time.monotonic() + left
+        self._pause_total = max(left, 1e-3)
         self._pause_title = title
         self._pause_countdown = bool(countdown)
         self._go(IslandState.PAUSED)
@@ -516,6 +599,7 @@ class Island(QWidget):
         self._arm_auto_hide(self._cfg.answer_seconds)
 
     def hide_animated(self) -> None:
+        """Fade out with a slight slide up, then hide."""
         if self._state is IslandState.HIDDEN and (self._fading_from is not None or not self.isVisible()):
             return
         had_focus = self._focus
@@ -524,14 +608,14 @@ class Island(QWidget):
         self._auto.stop()
         self._auto_deadline = None
         self._tick.stop()
-        self._spinner.stop()
+        self._loop.stop()
         if had_focus:
             self._restore_foreground()
         if not self.isVisible():
             self._finish_hide()
             return
-        self._start_tween(rect_to=self.geometry(), opacity_to=0.0, crossfade=False,
-                          ms=anim.duration(anim.FADE_OUT_MS), hide_at_end=True)
+        self._start_tween(rect_to=self.geometry().translated(0, -anim.HIDE_SLIDE_PX), opacity_to=0.0,
+                          crossfade=False, ms=anim.duration(anim.HIDE_MS), hide_at_end=True)
 
     def interactive_rects(self) -> list[QRect]:
         """Island rect in GLOBAL PHYSICAL px (empty when hidden). GUI thread only."""
@@ -576,44 +660,54 @@ class Island(QWidget):
         y = (h - ICON) // 2 if top is None else top
         return QRect(PAD_X, y, ICON, ICON)
 
-    def _build_input(self, state: IslandState) -> _Layout:
-        w, h = self._max_w(), min(INPUT_H, self._max_h())
-        x0 = PAD_X + ICON + GAP - 4
-        view = _View(state, "input", self._icon_rect(h))
-        edit_rect = QRect(x0, (h - 30) // 2, w - x0 - PAD_X, 30)
-        return _Layout(QSize(w, h), INPUT_RADIUS, view, [(self._edit, edit_rect)])
-
-    def _build_running(self, state: IslandState) -> _Layout:
-        w, h = min(RUNNING_W, self._max_w()), min(COMPACT_H, self._max_h())
-        x0 = PAD_X + ICON + GAP
-        timer_w = self._fm_small.horizontalAdvance("00:00") + 4
-        text_w = w - x0 - GAP - timer_w - PAD_X
-        self._spin_static = anim.reduce_motion()
-        view = _View(state, "dot" if self._spin_static else "spinner", self._icon_rect(h))
-        step = self._fm_main.elidedText(self._step or t("island.state.running"),
-                                        Qt.TextElideMode.ElideRight, max(0, text_w))
-        if self._model:
-            small_h = self._fm_small.lineSpacing()
-            top = (h - self._lh - small_h) // 2
-            view.texts.append(_Text(QRect(x0, top, text_w, self._lh), step, self._f_main, TEXT))
-            model = self._fm_small.elidedText(t("island.model_label", model=self._model),
-                                              Qt.TextElideMode.ElideRight, max(0, text_w))
-            view.texts.append(_Text(QRect(x0, top + self._lh, text_w, small_h), model, self._f_small,
-                                    TEXT_DIM))
-        else:
-            view.texts.append(_Text(QRect(x0, 0, text_w, h), step, self._f_main, TEXT))
-        view.texts.append(_Text(QRect(w - PAD_X - timer_w, 0, timer_w, h), "", self._f_small, TEXT_DIM,
-                                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "timer"))
-        return _Layout(QSize(w, h), h / 2, view)
-
     def _text_column(self, w: int) -> tuple[int, int]:
         x0 = PAD_X + ICON + GAP
         return x0, w - x0 - PAD_X
+
+    def _elide(self, text: str, fm: QFontMetrics, width: int) -> str:
+        return fm.elidedText(text, Qt.TextElideMode.ElideRight, max(0, width))
+
+    def _build_input(self, state: IslandState) -> _Layout:
+        w, h = self._max_w(), min(INPUT_H, self._max_h())
+        x0 = PAD_X + ICON + GAP - 2
+        view = _View(state, "input", self._icon_rect(h))
+        edit_rect = QRect(x0, (h - EDIT_H) // 2, w - x0 - PAD_X, EDIT_H)
+        return _Layout(QSize(w, h), INPUT_RADIUS, view, [(self._edit, edit_rect)])
+
+    def _build_running(self, state: IslandState) -> _Layout:
+        """Row 1: the current step (elided at the right). Row 2: model pill + elapsed timer, both in
+        the small font on one shared row rect so their baselines match."""
+        w = min(RUNNING_W, self._max_w())
+        x0, text_w = self._text_column(w)
+        row2_h = max(self._fm_small.lineSpacing(), self._fm_small.height() + 4)
+        content = self._lh + 2 + row2_h
+        h = max(COMPACT_H, content + 2 * PAD_Y_COMPACT)
+        top = (min(h, self._max_h()) - content) // 2
+        view = _View(state, "dot" if self._static else "pulse", self._icon_rect(min(h, self._max_h())))
+        step = self._elide(self._step or t("island.state.running"), self._fm_main, text_w)
+        view.texts.append(_Text(QRect(x0, top, text_w, self._lh), step, self._f_main, TEXT))
+        y2 = top + self._lh + 2
+        x = x0
+        if self._model:
+            pill_w = min(self._fm_small.horizontalAdvance(self._model) + 2 * PILL_PAD_X, text_w // 2)
+            label = self._elide(self._model, self._fm_small, pill_w - 2 * PILL_PAD_X)
+            view.texts.append(_Text(QRect(x, y2, pill_w, row2_h), label, self._f_small, TEXT_MUTED,
+                                    Qt.AlignmentFlag.AlignCenter, pill=True))
+            x += pill_w + BTN_GAP
+        timer_w = max(0, min(x0 + text_w - x, self._fm_small.horizontalAdvance("000:00") + 4))
+        view.texts.append(_Text(QRect(x, y2, timer_w, row2_h), "", self._f_small, TEXT_MUTED,
+                                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "timer"))
+        return _Layout(QSize(w, h), ISLAND_RADIUS, view)
 
     def _build_question(self, state: IslandState) -> _Layout:
         w = self._max_w()
         x0, iw = self._text_column(w)
         rows = int(bool(self._options)) + int(self._allow_text)
+        # a low max height cannot hold option buttons AND the answer field on separate rows:
+        # then they share one row (options left, answer + send right)
+        one_row = rows == 2 and 2 * PAD_Y + self._lh + 2 * (BTN_H + ROW_GAP) > self._max_h()
+        if one_row:
+            rows = 1
         fixed = 2 * PAD_Y + rows * (BTN_H + ROW_GAP)
         max_lines = max(1, min(QUESTION_MAX_LINES, (self._max_h() - fixed) // self._lh))
         lines = wrap_elide(self._question, self._f_main, iw, max_lines) or [""]
@@ -623,26 +717,34 @@ class Island(QWidget):
             view.texts.append(_Text(QRect(x0, y, iw, self._lh), line, self._f_main, TEXT))
             y += self._lh
         controls: list[tuple[QWidget, QRect]] = []
+        send_w = self._btn_send.sizeHint().width()
         if self._options:
             y += ROW_GAP
             self._ensure_option_buttons(len(self._options))
             n = len(self._options)
             hints = [b.sizeHint().width() for b in self._option_btns[:n]]
-            avail = iw - BTN_GAP * (n - 1)
-            widths = hints if sum(hints) <= avail else [max(40, avail // n)] * n
+            if one_row:
+                answer_min = min(140, iw // 3)
+                avail = iw - send_w - answer_min - BTN_GAP * (n + 1)
+                widths = hints if sum(hints) <= avail else [max(1, avail // n)] * n
+            else:
+                avail = iw - BTN_GAP * (n - 1)
+                widths = hints if sum(hints) <= avail else [max(40, avail // n)] * n
             x = x0
             for btn, bw in zip(self._option_btns[:n], widths, strict=True):
                 controls.append((btn, QRect(x, y, bw, BTN_H)))
                 x += bw + BTN_GAP
+            if one_row:
+                controls.append((self._answer, QRect(x, y, x0 + iw - send_w - BTN_GAP - x, BTN_H)))
+                controls.append((self._btn_send, QRect(x0 + iw - send_w, y, send_w, BTN_H)))
             y += BTN_H
-        if self._allow_text:
+        if self._allow_text and not one_row:
             y += ROW_GAP
-            send_w = self._btn_send.sizeHint().width()
             controls.append((self._answer, QRect(x0, y, iw - send_w - BTN_GAP, BTN_H)))
             controls.append((self._btn_send, QRect(x0 + iw - send_w, y, send_w, BTN_H)))
             y += BTN_H
         h = y + PAD_Y
-        return _Layout(QSize(w, h), EXPANDED_RADIUS, view, controls)
+        return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
 
     def _ensure_option_buttons(self, n: int) -> None:
         for i, btn in enumerate(self._option_btns):
@@ -685,29 +787,58 @@ class Island(QWidget):
             tw = min(self._btn_toggle.sizeHint().width(), iw - yes_w - no_w - 2 * BTN_GAP)
             controls.append((self._btn_toggle, QRect(x0 - 6, y, max(0, tw), BTN_H)))
         h = y + BTN_H + PAD_Y
-        return _Layout(QSize(w, h), EXPANDED_RADIUS, view, controls)
+        return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
 
     def _build_paused(self, state: IslandState) -> _Layout:
         w, h = self._max_w(), min(PAUSED_H, self._max_h())
         x0 = PAD_X + ICON + GAP
         res_w, can_w = self._btn_resume.sizeHint().width(), self._btn_cancel.sizeHint().width()
         right = w - PAD_X
+        full_title = self._pause_title or t("island.user_interrupted")
+        small_h = self._fm_small.lineSpacing() if self._pause_countdown else 0
+        # Compact: text and buttons on one row. When the title does not fit there but a second row fits
+        # the max height, the buttons go under the text (right aligned) instead of eliding the title.
+        stacked_h = 2 * PAD_Y + self._lh + small_h + ROW_GAP + BTN_H
+        one_row_text_w = right - x0 - GAP - BTN_GAP - res_w - can_w
+        if (self._fm_title.horizontalAdvance(full_title) > one_row_text_w
+                and stacked_h <= self._max_h()):
+            h = stacked_h
+            text_w = right - x0
+            if res_w + can_w > text_w - BTN_GAP:     # very narrow: shrink the buttons to the column
+                res_w = max(1, (text_w - BTN_GAP) * res_w // (res_w + can_w))
+                can_w = max(1, text_w - BTN_GAP - res_w)
+            by = PAD_Y + self._lh + small_h + ROW_GAP
+            controls: list[tuple[QWidget, QRect]] = [
+                (self._btn_cancel, QRect(right - can_w, by, can_w, BTN_H)),
+                (self._btn_resume, QRect(right - can_w - BTN_GAP - res_w, by, res_w, BTN_H)),
+            ]
+            top = PAD_Y
+            view = _View(state, "pause", self._icon_rect(self._lh, PAD_Y + (self._lh - ICON) // 2))
+            title = self._elide(full_title, self._fm_title, text_w)
+            view.texts.append(_Text(QRect(x0, top, text_w, self._lh), title, self._f_title, TEXT))
+            if self._pause_countdown:
+                view.texts.append(_Text(QRect(x0, top + self._lh, text_w, small_h), "", self._f_small,
+                                        TEXT_MUTED, key="countdown"))
+            return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
+        min_text = min(100, (right - x0) // 3)
+        avail = right - x0 - GAP - BTN_GAP - min_text
+        if res_w + can_w > avail:       # narrow island: the buttons shrink (labels elide), text keeps room
+            res_w = max(1, avail * res_w // (res_w + can_w))
+            can_w = max(1, avail - res_w)
         by = (h - BTN_H) // 2
-        controls: list[tuple[QWidget, QRect]] = [
+        controls = [
             (self._btn_cancel, QRect(right - can_w, by, can_w, BTN_H)),
             (self._btn_resume, QRect(right - can_w - BTN_GAP - res_w, by, res_w, BTN_H)),
         ]
         text_w = max(0, right - can_w - BTN_GAP - res_w - GAP - x0)
-        small_h = self._fm_small.lineSpacing() if self._pause_countdown else 0
         top = (h - self._lh - small_h) // 2
         view = _View(state, "pause", self._icon_rect(h))
-        title = QFontMetrics(self._f_title).elidedText(self._pause_title or t("island.user_interrupted"),
-                                                       Qt.TextElideMode.ElideRight, text_w)
+        title = self._elide(full_title, self._fm_title, text_w)
         view.texts.append(_Text(QRect(x0, top, text_w, self._lh), title, self._f_title, TEXT))
         if self._pause_countdown:
-            view.texts.append(_Text(QRect(x0, top + self._lh, text_w, small_h), "", self._f_small, TEXT_DIM,
-                                    key="countdown"))
-        return _Layout(QSize(w, h), h / 2, view, controls)
+            view.texts.append(_Text(QRect(x0, top + self._lh, text_w, small_h), "", self._f_small,
+                                    TEXT_MUTED, key="countdown"))
+        return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
 
     def _build_done(self, state: IslandState) -> _Layout:
         w = self._max_w()
@@ -730,8 +861,7 @@ class Island(QWidget):
             y += self._lh
         if macro:
             controls.append((self._btn_macro, QRect(x0 + iw - macro_w, (h - BTN_H) // 2, macro_w, BTN_H)))
-        radius = h / 2 if len(lines) == 1 else EXPANDED_RADIUS + 4
-        return _Layout(QSize(w, h), radius, view, controls)
+        return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
 
     # ====================================================================================== transitions
 
@@ -742,11 +872,12 @@ class Island(QWidget):
 
     def _go(self, state: IslandState) -> None:
         """Lay out ``state`` and animate to it (morph from the current look, or appear)."""
-        old_kind = self._shown_view.kind if self._layout is not None else IslandState.HIDDEN
+        shown_kind = self._shown_view.kind
         appearing = not self.isVisible() or self._fading_from is not None
         self._fading_from = None
         self._auto_fade = False
         self._state = state
+        self._static = anim.reduce_motion()
         if state not in (IslandState.DONE, IslandState.ERROR):
             self._auto.stop()
             self._auto_deadline = None
@@ -758,110 +889,166 @@ class Island(QWidget):
         for w, _ in lay.controls:
             w.setEnabled(True)
         if not self.isVisible():
-            start = QRect(target)
-            start.setWidth(max(1, round(target.width() * 0.9)))
-            start.setHeight(max(1, round(target.height() * 0.85)))
-            start.moveLeft(target.center().x() - start.width() // 2 + 1)
+            start = QRect(0, 0, max(1, round(target.width() * APPEAR_SCALE_W)),
+                          max(1, round(target.height() * APPEAR_SCALE_H)))
+            start.moveTo(target.x() + (target.width() - start.width()) // 2, target.y())
             self._radius = lay.radius
+            self._content_opacity = 1.0
             self._apply_view(lay)
             self.setWindowOpacity(0.0)
             self.setGeometry(start)
             self.show()
             self._start_tween(rect_to=target, opacity_to=1.0, crossfade=False,
-                              ms=anim.duration(anim.FADE_IN_MS))
+                              ms=anim.duration(anim.MORPH_MS), spring=True, fade_fast=True)
         else:
-            crossfade = old_kind is not state
+            crossfade = shown_kind is not state
             if not crossfade:
                 self._apply_view(lay)
             if (crossfade or appearing or self._tween.running or target != self.geometry()
                     or self.windowOpacity() < 1.0):
-                ms = anim.MORPH_MS if crossfade or appearing else anim.MORPH_MS // 2
+                big = crossfade or appearing
                 self._start_tween(rect_to=target, opacity_to=1.0, crossfade=crossfade,
-                                  ms=anim.duration(ms))
+                                  ms=anim.duration(anim.MORPH_MS if big else anim.STATE_MS), spring=big)
             else:
                 self._radius = lay.radius
         self._update_motion()
         self._update_rects()
 
     def _apply_view(self, lay: _Layout) -> None:
+        """Show exactly the controls of ``lay`` (explicitly: see the module docstring) and its painting."""
+        prev_kind = self._shown_view.kind
         self._shown_view = lay.view
         wanted = {id(w) for w, _ in lay.controls}
         for w in self._all_controls:
-            if id(w) not in wanted and w.isVisible():
+            if id(w) not in wanted and not w.isHidden():
                 w.hide()
         for w, r in lay.controls:
-            w.setGeometry(r)
-            w.show()
+            if w.geometry() != r:
+                w.setGeometry(r)
+            if w.isHidden():
+                w.show()
         self._visible_controls = [w for w, _ in lay.controls]
-        if lay.view.kind is IslandState.INPUT:
+        kind = lay.view.kind
+        if kind is IslandState.INPUT:
             self._edit.setFocus(Qt.FocusReason.OtherFocusReason)   # effective once the window is active
+        if kind is not prev_kind:
+            if kind in (IslandState.DONE, IslandState.ERROR):
+                self._icon_scale = ICON_POP_FROM
+                self._pop.start(anim.duration(anim.STATE_MS))
+            else:
+                self._pop.stop()
+                self._icon_scale = 1.0
         self.update()
 
     def _start_tween(self, *, rect_to: QRect, opacity_to: float, crossfade: bool, ms: int,
-                     hide_at_end: bool = False) -> None:
+                     hide_at_end: bool = False, spring: bool = False, fade_fast: bool = False) -> None:
+        """One tween drives geometry (spring or ease-out), window opacity and the content fade.
+
+        ``crossfade``: old content fades out, the view swaps, new content fades in (over
+        ``theme.ANIM_STATE_MS``, faster than the geometry). A cross-fade continues from the current
+        content opacity, so an interrupted transition never flashes. ``hide_at_end``: freeze the content
+        and hide the window when done.
+        """
         self._tween.stop()
-        self._clear_effect()
+        o = self._content_opacity
+        fade_in_only = not crossfade and not hide_at_end and o < 0.999
+        if crossfade:
+            cf_from, swapped = anim.crossfade_start(o), False
+        elif fade_in_only:
+            cf_from, swapped = 0.5 + o / 2.0, True     # new content still fading in: keep going
+        else:
+            cf_from, swapped = 1.0, True
+        if not hide_at_end:
+            self._clear_effect()
+            if not (crossfade or fade_in_only):
+                self._content_opacity = 1.0
         self._tw = {
             "rect_from": QRect(self.geometry()), "rect_to": QRect(rect_to),
             "r_from": self._radius, "r_to": self._layout.radius if self._layout else self._radius,
             "op_from": self.windowOpacity(), "op_to": opacity_to,
-            "crossfade": crossfade, "swapped": not crossfade, "hide": hide_at_end,
+            "op_ratio": 2.0 if fade_fast else 1.0,
+            "fade": crossfade or fade_in_only, "cf_from": cf_from,
+            "cf_ratio": max(1.0, ms / anim.STATE_MS) if anim.STATE_MS > 0 else 1.0,
+            "swapped": swapped, "hide": hide_at_end, "spring": spring,
         }
-        if crossfade and ms > 0:
+        has_children = bool(self._visible_controls) or bool(self._layout and self._layout.controls)
+        if (crossfade or fade_in_only) and ms > 0 and has_children:
             self._effect = QGraphicsOpacityEffect(self._body)
-            self._effect.setOpacity(1.0)
+            self._effect.setOpacity(o)
             self._body.setGraphicsEffect(self._effect)
         self._tween.start(ms)
+
+    def _interp_rect(self, a: QRect, b: QRect, g: float) -> QRect:
+        """Size follows the (possibly overshooting) curve, capped at the configured maximum; the
+        horizontal centre and the top edge never overshoot, so the shape stays anchored."""
+        gc = anim.clamp01(g)
+        w = min(self._max_w(), max(1, round(anim.lerp(a.width(), b.width(), g))))
+        h = min(self._max_h(), max(1, round(anim.lerp(a.height(), b.height(), g))))
+        cx = anim.lerp(a.x() + a.width() / 2.0, b.x() + b.width() / 2.0, gc)
+        top = anim.lerp(a.y(), b.y(), gc)
+        return QRect(round(cx - w / 2.0), round(top), w, h)
 
     def _on_tween_step(self, tv: float) -> None:
         tw = self._tw
         if not tw:
             return
-        rect = anim.lerp_rect(tw["rect_from"], tw["rect_to"], tv)
+        g = anim.spring(tv) if tw["spring"] else anim.ease_out(tv)
+        rect = tw["rect_to"] if tv >= 1.0 else self._interp_rect(tw["rect_from"], tw["rect_to"], g)
         if rect != self.geometry():
             self.setGeometry(rect)
-        self._radius = anim.lerp(tw["r_from"], tw["r_to"], tv)
-        op = anim.lerp(tw["op_from"], tw["op_to"], tv)
-        if abs(op - self.windowOpacity()) > 1e-3:
-            self.setWindowOpacity(op)
-        if tw["crossfade"]:
-            show_new, o = anim.crossfade(tv)
+        self._radius = anim.lerp(tw["r_from"], tw["r_to"], anim.clamp01(g))
+        op = anim.lerp(tw["op_from"], tw["op_to"], anim.ease_out(min(1.0, tv * tw["op_ratio"])))
+        if abs(op - self.windowOpacity()) > 1e-3 or tv >= 1.0:
+            self.setWindowOpacity(anim.clamp01(op))
+        if tw["fade"]:
+            ct = tw["cf_from"] + (1.0 - tw["cf_from"]) * min(1.0, tv * tw["cf_ratio"])
+            show_new, o = anim.crossfade(ct)
             if show_new and not tw["swapped"] and self._layout is not None:
                 tw["swapped"] = True
                 self._apply_view(self._layout)
             self._content_opacity = o
-            eff = getattr(self, "_effect", None)
-            if eff is not None:
-                eff.setOpacity(o)
+            if self._effect is not None:
+                self._effect.setOpacity(o)
         self.update()
 
     def _on_tween_done(self) -> None:
         tw, self._tw = self._tw, {}
-        self._clear_effect()
-        self._content_opacity = 1.0
         if tw and tw.get("hide"):
             self._finish_hide()
             return
-        if tw and not tw["swapped"] and self._layout is not None:
-            self._apply_view(self._layout)
+        self._clear_effect()
+        self._content_opacity = 1.0
         if self._layout is not None:
+            if self._shown_view is not self._layout.view:   # invariant: the end state shows the layout
+                self._apply_view(self._layout)
             self._radius = self._layout.radius
         self.update()
 
     def _clear_effect(self) -> None:
-        if getattr(self, "_effect", None) is not None:
+        if self._effect is not None:
             self._body.setGraphicsEffect(None)   # deletes the effect
             self._effect = None
 
     def _finish_hide(self) -> None:
         self._tween.stop()
         self._tw = {}
-        self._clear_effect()
+        self._pop.stop()
+        self._icon_scale = 1.0
+        self._loop.stop()
+        self._tick.stop()
         self._fading_from = None
         self._auto_fade = False
         self._state = IslandState.HIDDEN
         self._focus = False
         self.hide()
+        self._clear_effect()
+        self._content_opacity = 1.0
+        for w in self._all_controls:       # reset explicitly: nothing may survive into the next show
+            if not w.isHidden():
+                w.hide()
+        self._visible_controls = []
+        self._shown_view = _View(IslandState.HIDDEN)
+        self._layout = None
         self.setWindowOpacity(1.0)
         self._update_rects()
 
@@ -873,18 +1060,30 @@ class Island(QWidget):
         self._fading_from = None
         self._auto_fade = False
         self._state = state
-        self._start_tween(rect_to=self.geometry(), opacity_to=1.0, crossfade=False,
-                          ms=anim.duration(anim.FADE_IN_MS))
+        if self._layout is not None and self._shown_view is not self._layout.view:
+            self._apply_view(self._layout)
+        self._content_opacity = 1.0
+        target = self._target_rect(self._layout.size) if self._layout is not None else self.geometry()
+        self._start_tween(rect_to=target, opacity_to=1.0, crossfade=False,
+                          ms=anim.duration(anim.STATE_MS))
+        self._update_motion()
         self._update_rects()
 
     # ================================================================================ timers / motion
 
+    def _loop_wanted(self) -> bool:
+        if not self.isVisible() or self._static:
+            return False
+        if self._state is IslandState.RUNNING:
+            return True
+        return (self._state is IslandState.PAUSED and self._pause_countdown
+                and self._pause_deadline > time.monotonic())
+
     def _update_motion(self) -> None:
-        running = self._state is IslandState.RUNNING and self.isVisible()
-        if running and not self._spin_static:
-            self._spinner.start()
+        if self._loop_wanted():
+            self._loop.start()
         else:
-            self._spinner.stop()
+            self._loop.stop()
         self._arm_tick()
 
     def _arm_tick(self) -> None:
@@ -900,6 +1099,7 @@ class Island(QWidget):
             if left <= 0:
                 self._tick.stop()
                 self._update_dynamic("countdown")
+                self._update_icon()
                 return
             ms = int((left - math.floor(left)) * 1000) or 1000
         else:
@@ -908,7 +1108,12 @@ class Island(QWidget):
         self._tick.start(max(15, ms + 5))
 
     def _on_tick(self) -> None:
-        self._update_dynamic("timer" if self._state is IslandState.RUNNING else "countdown")
+        if self._state is IslandState.RUNNING:
+            self._update_dynamic("timer")
+        else:
+            self._update_dynamic("countdown")
+            if not self._loop.running:
+                self._update_icon()          # reduce motion: the ring steps once a second
         self._arm_tick()
 
     def _update_dynamic(self, key: str) -> None:
@@ -916,9 +1121,24 @@ class Island(QWidget):
             if item.key == key:
                 self.update(item.rect)
 
-    def _on_spin_frame(self) -> None:
-        if self._shown_view.icon == "spinner":
-            self.update(self._shown_view.icon_rect.adjusted(-2, -2, 2, 2))
+    def _update_icon(self) -> None:
+        r = self._shown_view.icon_rect
+        if not r.isNull():
+            self.update(r.adjusted(-6, -6, 6, 6))
+
+    def _on_loop_frame(self) -> None:
+        if self._shown_view.icon in ("pulse", "pause"):
+            self._update_icon()
+        if self._state is IslandState.PAUSED and time.monotonic() >= self._pause_deadline:
+            self._loop.stop()
+            self._update_icon()
+
+    def _on_pop_step(self, tv: float) -> None:
+        self._icon_scale = anim.lerp(ICON_POP_FROM, 1.0, anim.pop(tv))
+        self._update_icon()
+
+    def _pause_fraction(self) -> float:
+        return anim.clamp01((self._pause_deadline - time.monotonic()) / self._pause_total)
 
     def _dynamic_text(self, key: str) -> str:
         if key == "timer":
@@ -1021,6 +1241,8 @@ class Island(QWidget):
         if event.type() == QEvent.Type.ActivationChange:
             active = self.isActiveWindow()
             self._focus = active
+            if self._shown_view.kind is IslandState.INPUT:
+                self.update()                 # focus ring on the edge
             if self._state is IslandState.INPUT:
                 if active:
                     self._was_active_in_input = True
@@ -1044,7 +1266,7 @@ class Island(QWidget):
         super().showEvent(event)
 
     def hideEvent(self, event) -> None:
-        self._spinner.stop()
+        self._loop.stop()
         self._tick.stop()
         self._focus = False
         self._update_rects()
@@ -1059,6 +1281,7 @@ class Island(QWidget):
         self._step = t("island.thinking")
         self._model = ""
         self._started = time.monotonic()
+        self._edit.setCursorPosition(0)    # the fading-out prompt shows its start, never its clipped tail
         self._go(IslandState.RUNNING)      # leave INPUT first: losing activation must not dismiss
         self._restore_foreground()
         self.submitted.emit(text)
@@ -1134,18 +1357,31 @@ class Island(QWidget):
         path = QPainterPath()
         path.addRoundedRect(r, rad, rad)
         p.fillPath(path, self._bg_brush)
-        p.setPen(self._edge_pen)
-        p.drawPath(path)
+        ring = self._shown_view.kind is IslandState.INPUT and self._focus
+        p.strokePath(path, self._focus_pen if ring else self._edge_pen)
         p.setOpacity(self._content_opacity)
-        self._paint_view(p, self._shown_view)
+        self._paint_view(p, self._shown_view, event.rect())
         p.end()
 
-    def _paint_view(self, p: QPainter, view: _View) -> None:
-        self._paint_icon(p, view.icon, view.icon_rect)
+    def _paint_view(self, p: QPainter, view: _View, dirty: QRect | None = None) -> None:
+        """``dirty``: only items intersecting it are drawn (pulse frames repaint just the icon)."""
+        if dirty is None or dirty.intersects(view.icon_rect.adjusted(-6, -6, 6, 6)):
+            self._paint_icon(p, view.icon, view.icon_rect)
         for item in view.texts:
-            text = self._dynamic_text(item.key) if item.key else item.text
+            if dirty is not None and not dirty.intersects(item.rect):
+                continue
+            if item.key:          # changes at most once a second: elide at paint time
+                text = QFontMetrics(item.font).elidedText(self._dynamic_text(item.key),
+                                                          Qt.TextElideMode.ElideRight, item.rect.width())
+            else:
+                text = item.text
             if not text:
                 continue
+            if item.pill:
+                pr = QRectF(item.rect).adjusted(0.5, 0.5, -0.5, -0.5)
+                p.setPen(self._pill_pen)
+                p.setBrush(self._pill_brush)
+                p.drawRoundedRect(pr, pr.height() / 2, pr.height() / 2)
             p.setFont(item.font)
             p.setPen(item.color)
             p.drawText(item.rect, int(item.align), text)
@@ -1153,51 +1389,102 @@ class Island(QWidget):
     def _paint_icon(self, p: QPainter, icon: str, rect: QRect) -> None:
         if not icon or rect.isNull():
             return
-        rf = QRectF(rect).adjusted(2, 2, -2, -2)
+        rf = QRectF(rect).adjusted(1, 1, -1, -1)
         c = rf.center()
+        rad = rf.width() / 2
+        b = self._status_brushes
         p.save()
-        if icon == "spinner":
+        if icon in ("check", "error", "stopped") and self._icon_scale != 1.0:
+            p.translate(c)
+            p.scale(self._icon_scale, self._icon_scale)
+            p.translate(-c)
+        if icon == "input":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self._halo_brush)
+            p.drawEllipse(c, 7.5, 7.5)
+            p.setBrush(b["accent"])
+            p.drawEllipse(c, 4.0, 4.0)
+        elif icon == "pulse":
+            ph = self._loop.phase
+            ring = 4.5 + (rad - 5.0) * anim.ease_out(ph)
+            self._pulse_color.setAlphaF(0.65 * (1.0 - ph))
+            self._pulse_pen.setColor(self._pulse_color)
+            p.setPen(self._pulse_pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(c, ring, ring)
+            dot = 4.0 + 0.8 * (0.5 - 0.5 * math.cos(2.0 * math.pi * ph))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(b["accent"])
+            p.drawEllipse(c, dot, dot)
+        elif icon == "dot":
             p.setPen(self._track_pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(rf)
-            p.setPen(self._accent_pen)
-            p.drawArc(rf, int(-self._spinner.angle * 16) + 90 * 16, -100 * 16)
-        elif icon in ("dot", "input"):
-            if icon == "dot":
-                p.setPen(self._track_pen)
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawEllipse(rf)
+            p.drawEllipse(rf.adjusted(1, 1, -1, -1))
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(ACCENT)
+            p.setBrush(b["accent"])
             p.drawEllipse(c, 4.0, 4.0)
         elif icon == "pause":
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(WARN_COLOR)
-            bw, bh = 4.0, rf.height() * 0.75
-            p.drawRoundedRect(QRectF(c.x() - 5.5, c.y() - bh / 2, bw, bh), 1.5, 1.5)
-            p.drawRoundedRect(QRectF(c.x() + 1.5, c.y() - bh / 2, bw, bh), 1.5, 1.5)
-        elif icon == "check":
-            p.setPen(QPen(OK_COLOR, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
-                          Qt.PenJoinStyle.RoundJoin))
+            ring_r = rf.adjusted(1, 1, -1, -1)
+            p.setPen(self._track_pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(ring_r)
+            if self._pause_countdown:
+                frac = self._pause_fraction()
+                if frac > 0.0:
+                    p.setPen(self._ring_pen)
+                    p.drawArc(ring_r, 90 * 16, -round(frac * 360 * 16))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(b["warning"])
+            bw, bh = 2.4, 7.0
+            p.drawRoundedRect(QRectF(c.x() - 3.6, c.y() - bh / 2, bw, bh), 1.0, 1.0)
+            p.drawRoundedRect(QRectF(c.x() + 1.2, c.y() - bh / 2, bw, bh), 1.0, 1.0)
+        elif icon == "check":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(b["success"])
             p.drawEllipse(rf)
             path = QPainterPath()
-            path.moveTo(c.x() - 3.8, c.y() + 0.2)
-            path.lineTo(c.x() - 1.0, c.y() + 3.0)
-            path.lineTo(c.x() + 4.0, c.y() - 2.8)
-            p.drawPath(path)
-        elif icon in ("error", "confirm", "question"):
-            color = {"error": ERROR_COLOR, "confirm": WARN_COLOR, "question": ACCENT}[icon]
-            p.setPen(QPen(color, 2.0))
+            path.moveTo(c.x() - 4.0, c.y() + 0.3)
+            path.lineTo(c.x() - 1.2, c.y() + 3.0)
+            path.lineTo(c.x() + 4.2, c.y() - 2.8)
+            p.setPen(self._glyph_pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(rf)
-            p.setPen(color)
-            p.setFont(self._f_title)
-            p.drawText(rf, int(Qt.AlignmentFlag.AlignCenter), "?" if icon == "question" else "!")
-        elif icon == "stopped":
+            p.drawPath(path)
+        elif icon == "error":
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(TEXT_DIM)
-            p.drawRoundedRect(QRectF(c.x() - 5, c.y() - 5, 10, 10), 2.5, 2.5)
+            p.setBrush(b["error"])
+            p.drawEllipse(rf)
+            d = 3.4
+            p.setPen(self._glyph_pen)
+            p.drawLine(QPointF(c.x() - d, c.y() - d), QPointF(c.x() + d, c.y() + d))
+            p.drawLine(QPointF(c.x() - d, c.y() + d), QPointF(c.x() + d, c.y() - d))
+        elif icon == "stopped":
+            p.setPen(self._stop_pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(rf.adjusted(1, 1, -1, -1))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(b["error"])
+            p.drawRoundedRect(QRectF(c.x() - 3.5, c.y() - 3.5, 7.0, 7.0), 1.5, 1.5)
+        elif icon == "confirm":
+            tri = QPainterPath()
+            tri.moveTo(c.x(), rf.top() + 1.5)
+            tri.lineTo(rf.right() - 0.5, rf.bottom() - 1.5)
+            tri.lineTo(rf.left() + 0.5, rf.bottom() - 1.5)
+            tri.closeSubpath()
+            p.setPen(self._tri_pen)              # round joins soften the corners
+            p.setBrush(b["warning"])
+            p.drawPath(tri)
+            p.setPen(self._glyph_pen)
+            p.drawLine(QPointF(c.x(), c.y() - 2.0), QPointF(c.x(), c.y() + 2.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(b["on"])
+            p.drawEllipse(QPointF(c.x(), c.y() + 5.0), 1.2, 1.2)
+        elif icon == "question":
+            p.setPen(self._question_pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(rf.adjusted(1, 1, -1, -1))
+            p.setPen(ACCENT)
+            p.setFont(self._f_glyph)
+            p.drawText(rf, int(Qt.AlignmentFlag.AlignCenter), "?")
         p.restore()
 
     # ====================================================================================== geometry

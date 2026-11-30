@@ -4,6 +4,7 @@ import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+import re  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
@@ -11,10 +12,10 @@ import pytest  # noqa: E402
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QEnterEvent, QFontMetrics  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 from hotkey_agent.config import IslandCfg  # noqa: E402
-from hotkey_agent.ui import anim  # noqa: E402
+from hotkey_agent.ui import anim, theme  # noqa: E402
 from hotkey_agent.ui import island as island_mod  # noqa: E402
 from hotkey_agent.ui.island import (  # noqa: E402
     HistoryBrowser,
@@ -298,8 +299,13 @@ def test_paused_with_title_and_without_countdown(isl):
     elided = QFontMetrics(isl._f_title).elidedText("Агента призупинено", Qt.TextElideMode.ElideRight,
                                                    items[0].rect.width())
     assert items[0].text == elided
-    # vertically centred (no second line under the title)
-    assert abs(items[0].rect.center().y() - isl._layout.size.height() // 2) <= 1
+    btn_top = isl._btn_resume.geometry().top()
+    if btn_top > items[0].rect.bottom():
+        # stacked (title too wide for one row): the title is never elided, buttons sit under it
+        assert items[0].text == "Агента призупинено"
+    else:
+        # one row: vertically centred (no second line under the title)
+        assert abs(items[0].rect.center().y() - isl._layout.size.height() // 2) <= 1
     assert not isl._tick.isActive()
     assert isl._btn_resume.isVisible() and isl._btn_cancel.isVisible()
     # back to the normal user-input pause: default title and the countdown again
@@ -395,7 +401,7 @@ def test_hide_animated_stops_timers(isl):
     isl.set_running("крок", "haiku", time.monotonic())
     isl.hide_animated()
     assert not isl.isVisible() and isl.state is IslandState.HIDDEN
-    assert not isl._tick.isActive() and not isl._spinner.running
+    assert not isl._tick.isActive() and not isl._loop.running
     assert isl.interactive_rects() == [] and isl.interactive_rects_snapshot() == []
 
 
@@ -440,22 +446,24 @@ def test_animated_morph_reaches_target(isl, motion):
     type_text(isl._edit, "x")
     key(isl._edit, Qt.Key.Key_Return)
     assert isl._tween.running and isl._effect is not None     # geometry + cross-fade
-    assert isl._spinner.running
+    assert isl._loop.running
     QTest.qWait(anim.MORPH_MS + 150)
     assert not isl._tween.running and isl._effect is None
     assert isl.width() == min(island_mod.RUNNING_W, 420)
-    assert isl._radius == pytest.approx(isl.height() / 2)
-    assert isl._shown_view.icon == "spinner"
+    assert isl._radius == pytest.approx(min(theme.RADIUS_ISLAND, isl.height() / 2))
+    assert isl._shown_view.icon == "pulse"
     isl.set_paused(3)
     QTest.qWait(anim.MORPH_MS + 100)
-    assert not isl._spinner.running
+    assert isl._shown_view.icon == "pause" and isl._loop.running     # the countdown ring drains
+    isl.set_question("?", ["a"], False)
+    assert not isl._loop.running
 
 
 def test_reduce_motion_static_indicator(isl, motion):
     motion(True)
     isl.set_running("крок", "haiku", time.monotonic())
     assert not isl._tween.running
-    assert not isl._spinner.running
+    assert not isl._loop.running
     assert isl._shown_view.icon == "dot"
 
 
@@ -537,3 +545,436 @@ def test_coordinate_mapping_roundtrip():
     lx, ly = island_mod.phys_to_logical(1920 + 300, -200 + 150, origin, scale)
     assert (lx, ly) == (1920 + 200, -200 + 100)
     assert island_mod.logical_to_phys(lx, ly, origin, scale) == (1920 + 300, -200 + 150)
+
+
+# ------------------------------------------------------------------ stale widgets (regression) / walk
+
+PROMPT = "відкрий калькулятор і порахуй 12345 помножити на 678 і покажи результат у великому вікні"
+LONG_STEP = "Відкриваю Калькулятор і рахую дуже довгий вираз у вікні з довгою назвою документа"
+
+
+def settle(w: Island) -> None:
+    """Finish every running transition now (deterministic, no waiting)."""
+    for _ in range(3):
+        w._tween.finish()
+        w._pop.finish()
+
+
+def visible_controls(w: Island) -> set[int]:
+    return {id(c) for c in w._all_controls if c.isVisible()}
+
+
+def visible_children(w: Island) -> list:
+    return [c for c in w.findChildren(QWidget) if c.isVisible() and c is not w._body]
+
+
+def allowed_controls(w: Island) -> set[int]:
+    s = w.state
+    if s is IslandState.INPUT:
+        ws = [w._edit]
+    elif s is IslandState.QUESTION:
+        ws = [*w._option_btns[:len(w._options)], w._answer, w._btn_send]
+    elif s is IslandState.CONFIRM:
+        ws = [w._btn_yes, w._btn_no, w._btn_toggle]
+    elif s is IslandState.PAUSED:
+        ws = [w._btn_resume, w._btn_cancel]
+    elif s is IslandState.DONE:
+        ws = [w._btn_macro]
+    else:                                   # RUNNING / ERROR / HIDDEN
+        ws = []
+    return {id(c) for c in ws}
+
+
+def required_controls(w: Island) -> set[int]:
+    s = w.state
+    ws = {IslandState.INPUT: [w._edit], IslandState.PAUSED: [w._btn_resume, w._btn_cancel],
+          IslandState.CONFIRM: [w._btn_yes, w._btn_no]}.get(s, [])
+    if s is IslandState.DONE and w._offer_macro:
+        ws = [w._btn_macro]
+    if s is IslandState.QUESTION:
+        ws = list(w._option_btns[:len(w._options)]) + ([w._answer, w._btn_send] if w._allow_text else [])
+    return {id(c) for c in ws}
+
+
+def assert_only_current_widgets(w: Island) -> None:
+    if w.state is IslandState.HIDDEN:
+        assert not w.isVisible()
+        assert all(c.isHidden() for c in w._all_controls)     # explicit reset, nothing survives a hide
+        return
+    assert w.isVisible()
+    assert w._shown_view.kind is w.state                       # settled: painting matches the state
+    vis = visible_controls(w)
+    assert vis <= allowed_controls(w), w.state
+    assert required_controls(w) <= vis, w.state
+    assert {id(c) for c in w._visible_controls} == vis
+    assert fits_max(w)
+    win = w.rect()
+    for c in w._all_controls:
+        if c.isVisible():
+            assert win.contains(c.geometry()), (w.state, c)
+    for item in w._shown_view.texts:
+        assert win.contains(item.rect), (w.state, item.text)
+        if not item.key:
+            assert QFontMetrics(item.font).horizontalAdvance(item.text) <= item.rect.width() + 1
+    assert w.windowOpacity() == pytest.approx(1.0)
+    assert w._content_opacity == pytest.approx(1.0) and w._effect is None
+
+
+def assert_running_shows_step(w: Island, step: str) -> None:
+    assert w.state is IslandState.RUNNING and w._shown_view.kind is IslandState.RUNNING
+    first = w._shown_view.texts[0]
+    assert first.text == QFontMetrics(first.font).elidedText(step, Qt.TextElideMode.ElideRight,
+                                                            first.rect.width())
+    assert visible_children(w) == []                           # no line edit, no stale button
+
+
+@pytest.mark.parametrize("animated", [False, True])
+def test_regression_no_stale_widgets_after_done_then_new_task(isl, motion, animated):
+    """Real screenshot bug: after a DONE with "Зберегти як макрос", the next task showed the old button
+    and the left-clipped prompt (the input line edit) in the running view."""
+    motion(not animated)
+    isl.set_done("Готово", 5, True)
+    settle(isl)
+    assert isl._btn_macro.isVisible()
+    isl.hide_animated()
+    settle(isl)
+    assert not isl.isVisible()
+    isl.show_input(["стара"])
+    assert not isl._btn_macro.isVisible()                      # also while it is still appearing
+    settle(isl)
+    assert visible_controls(isl) == {id(isl._edit)}            # the macro button did not come back
+    type_text(isl._edit, PROMPT)
+    key(isl._edit, Qt.Key.Key_Return)
+    assert isl._edit.cursorPosition() == 0                     # fading-out prompt shows its start
+    isl.set_running(LONG_STEP, "haiku", time.monotonic())
+    settle(isl)
+    assert_running_shows_step(isl, LONG_STEP)
+    assert isl._shown_view.texts[0].text.endswith("…")    # elided at the RIGHT
+    assert not isl._btn_macro.isVisible() and not isl._edit.isVisible()
+    assert all(PROMPT[4:30] not in x.text for x in isl._shown_view.texts)
+
+
+def test_regression_auto_hidden_done_then_hotkey(make, motion):
+    motion(False)
+    w = make(answer_seconds=0.05)
+    w.set_done("Готово", 5, True)
+    QTest.qWait(80 + anim.HIDE_MS + 200)                      # auto-hide fade finished
+    assert not w.isVisible()
+    w.show_input([])
+    assert not w._btn_macro.isVisible()
+    settle(w)
+    assert_only_current_widgets(w)
+
+
+def test_hide_during_crossfade_leaves_nothing_behind(isl, motion):
+    motion(False)
+    isl.set_done("Готово", 5, True)
+    settle(isl)
+    isl.show_input([])
+    settle(isl)
+    type_text(isl._edit, PROMPT)
+    key(isl._edit, Qt.Key.Key_Return)                          # INPUT -> RUNNING cross-fade starts
+    assert isl._shown_view.kind is IslandState.INPUT           # swap happens at the midpoint, not before
+    isl.hide_animated()                                        # e.g. kill switch before the midpoint
+    settle(isl)
+    assert_only_current_widgets(isl)
+    isl.set_running("Крок", "haiku", time.monotonic())
+    settle(isl)
+    assert_running_shows_step(isl, "Крок")
+
+
+def test_hover_cancel_of_interrupted_fade_shows_current_view(make, motion):
+    motion(False)
+    w = make(answer_seconds=0.05)
+    w.set_running("Крок", "haiku", time.monotonic())
+    settle(w)
+    w.set_done("Готово", 1, True)                             # cross-fade RUNNING -> DONE, not settled
+    w.hide_animated()
+    w._auto_fade = True                                        # as if the done timer started the fade
+    p = QPointF(10, 10)
+    QApplication.sendEvent(w, QEnterEvent(p, p, p))
+    settle(w)
+    assert w.state is IslandState.DONE
+    assert_only_current_widgets(w)
+
+
+def _walk(isl: Island, fast: bool):
+    """input -> running -> question -> running -> confirm -> running -> paused -> running -> done ->
+    hidden -> input -> running -> question -> running -> error -> hidden -> input -> hidden ->
+    paused (tray) -> running -> error (stopped) -> done (no macro)."""
+    from hotkey_agent.i18n import t
+
+    def click(btn):
+        if fast:
+            btn.click()                                        # works mid-animation too
+        else:
+            QTest.mouseClick(btn, Qt.MouseButton.LeftButton)
+
+    def submit():
+        type_text(isl._edit, PROMPT)
+        key(isl._edit, Qt.Key.Key_Return)
+
+    yield lambda: isl.show_input(["a", "b"])
+    yield submit
+    yield lambda: isl.set_running("Відкриваю Калькулятор", "haiku", time.monotonic())
+    yield lambda: isl.set_question("Який режим?", ["Звичайний", "Інженерний"], True)
+    yield lambda: click(isl._option_btns[1])
+    yield lambda: isl.set_confirm(LONG_PS)
+    yield lambda: click(isl._btn_toggle)
+    yield lambda: click(isl._btn_yes)
+    yield lambda: isl.set_paused(3)
+    yield lambda: click(isl._btn_resume)
+    yield lambda: isl.set_step("Друкую 12345*678")
+    yield lambda: isl.set_done("Результат: 8 369 910", 9, True)
+    yield isl.hide_animated
+    yield lambda: isl.show_input(["a"])
+    yield submit
+    yield lambda: isl.set_running(LONG, "opus", time.monotonic())
+    yield lambda: isl.set_question("Як назвати файл?", [], False)
+    yield lambda: isl.set_running(LONG, "opus", time.monotonic())
+    yield lambda: isl.set_error("Не вдалося знайти вікно")
+    yield isl.hide_animated
+    yield lambda: isl.show_input([])
+    yield lambda: key(isl._edit, Qt.Key.Key_Escape)
+    yield lambda: isl.set_paused(0, title=t("island.tray_paused"), countdown=False)
+    yield lambda: isl.set_running("Продовжую", "haiku", time.monotonic())
+    yield lambda: isl.set_error("Зупинено", stopped=True)
+    yield lambda: isl.set_done("Готово", None, False)
+
+
+@pytest.mark.parametrize("mode", ["instant", "animated", "animated-rapid"])
+@pytest.mark.parametrize("cfg", [{}, {"max_width": 300, "max_height": 80},
+                                 {"max_width": 240, "max_height": 80},     # config minimum
+                                 {"max_width": 900, "max_height": 400}])
+def test_state_walk_only_current_widgets_visible(make, motion, mode, cfg):
+    motion(mode == "instant")
+    w = make(**cfg)
+    for step in _walk(w, fast=mode == "animated-rapid"):
+        step()
+        if mode != "animated-rapid":
+            settle(w)
+            assert_only_current_widgets(w)
+            if w.state is IslandState.RUNNING:
+                assert_running_shows_step(w, w._step)
+        else:
+            assert fits_max(w)                                 # max respected mid-animation as well
+    settle(w)
+    assert_only_current_widgets(w)
+    assert w.state is IslandState.DONE
+
+
+def test_morph_spring_stays_within_max_and_anchored(isl, motion):
+    motion(False)
+    isl.show_input([])
+    settle(isl)
+    center = isl.geometry().center().x()
+    type_text(isl._edit, "x")
+    key(isl._edit, Qt.Key.Key_Return)
+    tw = isl._tw
+    assert tw["spring"]
+    widths = []
+    for i in range(0, 101, 5):                                 # sample the curve deterministically
+        isl._on_tween_step(i / 100)
+        g = isl.geometry()
+        widths.append(g.width())
+        assert fits_max(isl)
+        assert abs(g.center().x() - center) <= 1
+        assert g.y() == tw["rect_to"].y()
+    assert min(widths) < tw["rect_to"].width()                  # the spring overshoots slightly ...
+    assert widths[-1] == tw["rect_to"].width()                  # ... and lands exactly
+
+
+def test_tween_has_no_spurious_end_frame(qapp):
+    seen: list[float] = []
+    tw = anim.Tween(qapp, seen.append)
+    tw.start(200)
+    tw.finish()
+    seen.clear()
+    tw.start(200)                                              # restart a finished animation
+    assert all(v < 0.5 for v in seen), seen                    # used to emit 1.0 first (snap to end)
+    tw.stop()
+
+
+def test_content_crossfade_is_continuous_and_swaps_at_midpoint(isl, motion):
+    motion(False)
+    isl.set_running("Крок", "haiku", time.monotonic())
+    settle(isl)
+    isl.set_question("Так чи ні?", ["Так", "Ні"], False)
+    assert isl._effect is not None
+    ops = []
+    for i in range(0, 101, 2):
+        isl._on_tween_step(i / 100)
+        ops.append(isl._content_opacity)
+        if isl._shown_view.kind is IslandState.RUNNING:
+            assert not any(b.isVisible() for b in isl._option_btns)
+    assert isl._shown_view.kind is IslandState.QUESTION
+    assert min(ops) == pytest.approx(0.0, abs=0.1) and ops[-1] == pytest.approx(1.0)
+    assert all(abs(a - b) <= 0.2 for a, b in zip(ops, ops[1:], strict=False))   # no jumps
+    settle(isl)
+    assert isl._effect is None
+
+
+def test_interrupted_crossfade_continues_from_current_opacity(isl, motion):
+    motion(False)
+    isl.set_running("Крок", "haiku", time.monotonic())
+    settle(isl)
+    isl.set_question("?", ["a"], False)
+    isl._on_tween_step(0.15)                                   # old content partly faded out
+    o = isl._content_opacity
+    assert 0.0 < o < 1.0
+    isl.set_confirm("Видалити?")                               # new target mid-way
+    isl._on_tween_step(0.0)
+    assert isl._content_opacity == pytest.approx(o, abs=0.02)  # no flash back to full opacity
+
+
+def test_hide_fades_and_slides_up(isl, motion):
+    motion(False)
+    isl.set_done("Готово", 1, False)
+    settle(isl)
+    g0 = isl.geometry()
+    isl.hide_animated()
+    isl._on_tween_step(0.5)
+    assert isl.geometry().y() < g0.y() and isl.windowOpacity() < 1.0
+    assert isl.geometry().y() >= g0.y() - anim.HIDE_SLIDE_PX
+    settle(isl)
+    assert not isl.isVisible() and isl.windowOpacity() == pytest.approx(1.0)
+
+
+def test_done_icon_pops_in(isl, motion):
+    motion(False)
+    isl.set_running("Крок", "haiku", time.monotonic())
+    settle(isl)
+    isl.set_done("Готово", 1, False)
+    isl._tween.finish()                                         # view swapped -> pop started
+    assert isl._pop.running and isl._icon_scale < 1.0
+    isl._pop.finish()
+    assert isl._icon_scale == pytest.approx(1.0)
+    motion(True)
+    isl.set_error("Помилка")
+    assert not isl._pop.running and isl._icon_scale == pytest.approx(1.0)
+
+
+def test_running_pulse_loop_only_while_running(isl, motion):
+    motion(False)
+    isl.set_running("Крок", "haiku", time.monotonic())
+    assert isl._loop.running
+    isl.set_question("?", ["a"], False)
+    assert not isl._loop.running                               # idle: nothing animates
+    isl.set_done("ok", 1, False)
+    settle(isl)
+    assert not isl._loop.running and not isl._tween.running and not isl._pop.running
+
+
+def test_pause_ring_drains_and_stops(isl, motion):
+    motion(False)
+    isl.set_paused(0.3)
+    settle(isl)
+    assert isl._shown_view.icon == "pause" and isl._loop.running
+    f0 = isl._pause_fraction()
+    QTest.qWait(120)
+    assert isl._pause_fraction() < f0
+    QTest.qWait(400)
+    assert isl._pause_fraction() == 0.0 and not isl._loop.running
+    isl.set_paused(5, countdown=False)                         # tray pause: no ring, no loop
+    assert not isl._loop.running
+    motion(True)
+    isl.set_paused(3)
+    assert not isl._loop.running and isl._tick.isActive()      # reduce motion: steps once a second
+
+
+def test_running_row_layout_pill_and_timer_baseline(isl):
+    isl.set_running("Крок", "sonnet", time.monotonic())
+    texts = isl._shown_view.texts
+    pill = next(x for x in texts if x.pill)
+    timer = next(x for x in texts if x.key == "timer")
+    assert pill.text == "sonnet" and pill.color == island_mod.TEXT_MUTED
+    assert timer.color == island_mod.TEXT_MUTED
+    assert (pill.rect.top(), pill.rect.height()) == (timer.rect.top(), timer.rect.height())
+    assert pill.font == timer.font                              # same font + same row -> same baseline
+    assert timer.rect.left() > pill.rect.right()
+    assert texts[0].rect.left() == pill.rect.left() >= island_mod.PAD_X + island_mod.ICON
+
+
+def test_palette_uses_theme_tokens(isl):
+    assert theme.qcolor(theme.SURFACE, theme.SURFACE_ALPHA) == island_mod.BG
+    assert theme.qcolor(theme.SURFACE_BORDER) == island_mod.EDGE
+    assert theme.qcolor(theme.ACCENT) == island_mod.ACCENT
+    assert theme.qcolor(theme.TEXT) == island_mod.TEXT
+    assert theme.qcolor(theme.TEXT_MUTED) == island_mod.TEXT_MUTED
+    assert isl._btn_yes._bg == island_mod.ACCENT and isl._btn_no._bg == island_mod.RAISED
+    assert theme.ACCENT in isl._answer.styleSheet() and theme.SURFACE_RAISED in isl._answer.styleSheet()
+    assert island_mod.FONT_FAMILIES == [theme.FONT_FAMILY, theme.FONT_FALLBACK]
+    isl.show_input([])
+    assert isl._radius == pytest.approx(theme.RADIUS_INPUT)
+    isl.set_done("ok", 1, False)
+    assert isl._radius == pytest.approx(min(theme.RADIUS_ISLAND, isl.height() / 2))
+    with open(island_mod.__file__, encoding="utf-8") as fh:
+        code = fh.read().split('"""', 2)[2]                     # skip the module docstring
+    assert not re.search(r"QColor\(\s*\d", code)                # no hard-coded RGB colours
+    assert not re.search(r"#[0-9a-fA-F]{6}\b", code)
+
+
+def test_button_hover_blends(isl, motion):
+    motion(False)
+    isl.set_paused(3)
+    settle(isl)
+    b = isl._btn_resume
+    p = QPointF(5, 5)
+    QApplication.sendEvent(b, QEnterEvent(p, p, p))
+    assert b._hover.running and b._hover.target == 1.0
+    QTest.qWait(anim.BUTTON_MS + 150)
+    assert b._hover.value == pytest.approx(1.0) and not b._hover.running
+    b.hide()
+    assert b._hover.value == 0.0                               # never comes back looking hovered
+    motion(True)
+    b.show()
+    QApplication.sendEvent(b, QEnterEvent(p, p, p))
+    assert b._hover.value == 1.0                               # reduce motion: instant
+
+
+def test_reduce_motion_all_durations_zero(motion):
+    motion(True)
+    for ms in (anim.MORPH_MS, anim.STATE_MS, anim.HIDE_MS, anim.BUTTON_MS):
+        assert anim.duration(ms) == 0
+    assert anim.MORPH_MS == theme.ANIM_MORPH_MS and anim.STATE_MS == theme.ANIM_STATE_MS
+    assert anim.HIDE_MS == theme.ANIM_HIDE_MS and anim.PULSE_MS == theme.ANIM_PULSE_MS
+    assert anim.BUTTON_MS == theme.ANIM_BUTTON_MS
+
+
+def test_paused_layout_one_row_or_stacked(make):
+    from hotkey_agent.i18n import t
+
+    wide = make(max_width=1200)
+    wide.set_paused(3)
+    items = wide._shown_view.texts
+    assert items[0].text == t("island.user_interrupted")                # fits beside the buttons
+    assert wide._btn_resume.geometry().top() < items[0].rect.bottom()  # one row
+    narrow = make(max_width=240, max_height=200)
+    narrow.set_paused(3)
+    items = narrow._shown_view.texts
+    assert narrow._btn_resume.geometry().top() > items[-1].rect.bottom()   # buttons under the text
+    assert fits_max(narrow)
+    for c in (narrow._btn_resume, narrow._btn_cancel):
+        assert narrow.rect().contains(c.geometry())
+    low = make(max_width=240, max_height=80)                           # no room for a second row
+    low.set_paused(3)
+    assert fits_max(low) and low.height() == island_mod.PAUSED_H
+
+
+def test_every_state_paints(isl, motion):
+    """Smoke: every view (incl. the focus ring and mid-animation frames) paints without errors."""
+    motion(False)
+    isl.show_input([])
+    isl._focus = True
+    assert not isl.grab().isNull()
+    isl._focus = False
+    for apply in (lambda: isl.set_running("Крок", "haiku", time.monotonic()),
+                  lambda: isl.set_question("?", ["a"], True), lambda: isl.set_confirm("Видалити?"),
+                  lambda: isl.set_paused(3), lambda: isl.set_paused(3, countdown=False),
+                  lambda: isl.set_done("ok", 1, True), lambda: isl.set_error("x"),
+                  lambda: isl.set_error("x", stopped=True)):
+        apply()
+        isl._on_tween_step(0.3)
+        assert not isl.grab().isNull()
+        settle(isl)
+        assert not isl.grab().isNull()

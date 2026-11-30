@@ -34,8 +34,11 @@ class FakeHooks:
         self.started += 1
         return True
 
+    def start_watchdog(self, *a, **k):
+        self.watchdog = True
+
     def stop(self, timeout=0):
-        pass
+        self.watchdog = False
 
 
 @pytest.fixture()
@@ -341,7 +344,7 @@ def test_tray_pause_shows_title_without_countdown(app, monkeypatch):
     _start_hang(app, monkeypatch)
     app.pause.on_real_input()                 # ordinary user-input pause: default view with countdown
     assert pump(lambda: bool(calls))
-    assert calls[-1][1] == {}
+    assert calls[-1][1] == {"total": app.pause.auto_resume_s}   # ring drains over the whole pause
     calls.clear()
     app._on_tray_pause(True)
     app._pause_tick()

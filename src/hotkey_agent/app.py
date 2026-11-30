@@ -356,6 +356,7 @@ class App(QObject):
         if self.cfg.pause.enabled:
             self.hooks.stop()
             self.hooks.start()   # re-armed per task: Windows may silently drop slow LL hooks
+            self.hooks.start_watchdog()   # ... and kept alive while it runs (stopped by hooks.stop())
         if self.cfg.edge_frame.enabled:
             self.edge.show_frame()
         self.tray.set_busy(True)
@@ -538,7 +539,9 @@ class App(QObject):
         if self.agent_paused:   # tray pause: no countdown, it only ends with an explicit resume
             self.island.set_paused(self.pause.seconds_left(), title=t("island.tray_paused"), countdown=False)
         else:
-            self.island.set_paused(self.pause.seconds_left())
+            # Repeated every pause tick: the island keeps one deadline and the full length (``total``), so the
+            # ring and "Продовжу через N с" drain together and only rise again when the deadline moves.
+            self.island.set_paused(self.pause.seconds_left(), total=self.pause.auto_resume_s)
 
     def _on_island_resume(self) -> None:
         if self.agent_paused:

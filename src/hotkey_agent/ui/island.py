@@ -40,6 +40,12 @@ Design decisions (verified facts in brackets):
 * Mascot (:mod:`hotkey_agent.ui.mascot`): running / paused / done / error show the animated spark
   mascot in a ``MASCOT`` box. The frame clock (``anim.Loop``) runs only while it moves: always while
   running, for the short done / error reaction, and for the draining pause ring around it.
+* Pause countdown: the island keeps ONE absolute deadline on its own monotonic clock (injectable for
+  tests) and the pause length (``total`` = ``pause.auto_resume_seconds``). The ring fraction and the
+  "Продовжу через N с" text are computed from it on every frame, the text FROM the shown ring value, so
+  they can never disagree. The app repeats ``set_paused`` every 250 ms: a repeat with (almost) the same
+  deadline changes nothing (no re-layout, no restart of the drain); a later deadline (the user moved the
+  mouse again) eases the ring back up from what is on screen over ``RING_CATCHUP_S``.
 * DONE clicks: a single click on the body (buttons and the text view take their own clicks) expands
   the full answer after ``styleHints().mouseDoubleClickInterval()``; a double click cancels that and
   emits ``open_history``. Expanded, the auto-hide timer is suspended; click / Esc / "Згорнути" collapse
@@ -55,6 +61,7 @@ import math
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -115,6 +122,8 @@ EXPANDED_MAX_H = 320    # expanded answer: height limit (at least the configured
 APPEAR_SCALE_W = 0.92   # first appearance grows from this fraction of the target size
 APPEAR_SCALE_H = 0.7
 ICON_POP_FROM = 0.8     # done / error icon pop-in scale
+RING_CATCHUP_S = 0.35   # pause deadline extended: the ring eases back up over this time
+DEADLINE_EPS_S = 0.05   # repeated set_paused: deadline changes below this are jitter, not an extension
 
 # ---- colours: theme tokens only (contrast on SURFACE: TEXT ~16:1, TEXT_MUTED ~7:1; SURFACE on ACCENT ~5:1)
 BG = theme.qcolor(theme.SURFACE, theme.SURFACE_ALPHA)
@@ -413,7 +422,8 @@ class Island(QWidget):
     open_history = Signal(int)
     save_macro = Signal()
 
-    def __init__(self, cfg: IslandCfg | None = None, parent: QWidget | None = None) -> None:
+    def __init__(self, cfg: IslandCfg | None = None, parent: QWidget | None = None, *,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         flags = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
                  | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.NoDropShadowWindowHint)
         super().__init__(parent, flags)
@@ -461,8 +471,11 @@ class Island(QWidget):
         self._allow_text = False
         self._summary = ""
         self._expanded = False
+        self._clock = clock                # pause deadline / ring / countdown text (tests inject a fake)
         self._pause_deadline = 0.0
         self._pause_total = 1.0
+        self._ring_from = 1.0              # ring value on screen when the deadline was extended
+        self._ring_t0: float | None = None  # start of that ease back up (None: ring == target)
         self._pause_title: str | None = None   # None: t("island.user_interrupted")
         self._pause_countdown = True
         self._done_text = ""
@@ -627,15 +640,52 @@ class Island(QWidget):
         self._expanded = False
         self._go(IslandState.CONFIRM)
 
-    def set_paused(self, seconds_left: float, title: str | None = None, countdown: bool = True) -> None:
+    def set_paused(self, seconds_left: float, title: str | None = None, countdown: bool = True,
+                   total: float | None = None) -> None:
         """Pause view. ``title`` replaces "Ви втрутилися — пауза"; ``countdown=False`` hides the
-        "Продовжу через N с" line and the draining ring (a tray pause does not auto-resume)."""
+        "Продовжу через N с" line and the draining ring (a tray pause does not auto-resume).
+        ``total``: the full pause length (the ring is ``seconds_left / total``); without it the longest
+        ``seconds_left`` seen in this pause is used. Safe to call repeatedly (see the module docstring)."""
+        now = self._clock()
         left = max(0.0, float(seconds_left))
-        self._pause_deadline = time.monotonic() + left
-        self._pause_total = max(left, 1e-3)
-        self._pause_title = title
-        self._pause_countdown = bool(countdown)
-        self._go(IslandState.PAUSED)
+        countdown = bool(countdown)
+        deadline = now + left
+        same = (self._state is IslandState.PAUSED and self.isVisible() and self._fading_from is None
+                and title == self._pause_title and countdown == self._pause_countdown)
+        if total is not None and float(total) > 0:
+            new_total = float(total)
+        elif same:
+            new_total = self._pause_total
+        else:
+            new_total = left
+        new_total = max(new_total, left, 1e-3)
+        if not same:
+            self._pause_deadline = deadline
+            self._pause_total = new_total
+            self._ring_t0 = None
+            self._pause_title = title
+            self._pause_countdown = countdown
+            self._go(IslandState.PAUSED)
+            return
+        # Same pause view again (the app's 250 ms tick, or the user extended the pause): keep the layout.
+        if self._layout is not None:
+            for w, _ in self._layout.controls:
+                w.setEnabled(True)            # as a fresh pause view (_go) would
+        if abs(deadline - self._pause_deadline) < DEADLINE_EPS_S and new_total == self._pause_total:
+            return
+        shown = self._ring_value(now)
+        extended = deadline > self._pause_deadline + DEADLINE_EPS_S
+        self._pause_deadline = deadline
+        self._pause_total = new_total
+        self._static = anim.reduce_motion()
+        if extended and countdown and not self._static:
+            self._ring_from = shown
+            self._ring_t0 = now
+        elif self._static:
+            self._ring_t0 = None    # reduce motion: the new value at once (an ease in progress continues)
+        self._update_motion()
+        self._update_dynamic("countdown")
+        self._update_icon()
 
     def set_done(self, short: str, record_id: int | None, offer_macro: bool, full: str = "") -> None:
         """Result view. ``full``: the whole answer, shown when the user clicks the island (expand);
@@ -1224,7 +1274,7 @@ class Island(QWidget):
         if not self.isVisible() or self._static:
             return False
         if self._state is IslandState.PAUSED:
-            return self._pause_countdown and self._pause_deadline > time.monotonic()
+            return self._pause_countdown and self._pause_deadline > self._clock()
         if self._state in (IslandState.RUNNING, IslandState.DONE, IslandState.ERROR):
             return self._mascot.animating(time.monotonic())
         return False
@@ -1245,7 +1295,7 @@ class Island(QWidget):
             elapsed_ms = int(max(0.0, now - self._started) * 1000)
             ms = 1000 - elapsed_ms % 1000
         elif self._state is IslandState.PAUSED and self._pause_countdown:
-            left = self._pause_deadline - now
+            left = self._pause_seconds_shown(self._clock())
             if left <= 0:
                 self._tick.stop()
                 self._update_dynamic("countdown")
@@ -1279,6 +1329,8 @@ class Island(QWidget):
     def _on_loop_frame(self) -> None:
         if self._shown_view.icon == "mascot":
             self._update_icon()
+        if self._state is IslandState.PAUSED and self._ring_t0 is not None:
+            self._update_dynamic("countdown")   # the text follows the ring while it eases back up
         if not self._loop_wanted():          # reaction finished / countdown over: final still frame
             self._loop.stop()
             self._update_icon()
@@ -1287,14 +1339,31 @@ class Island(QWidget):
         self._icon_scale = anim.lerp(ICON_POP_FROM, 1.0, anim.pop(tv))
         self._update_icon()
 
+    def _ring_value(self, now: float) -> float:
+        """The pause ring on screen at ``now``: the deadline's fraction, or, right after the deadline
+        was extended, an ease from the value that was shown then towards it (never a jump)."""
+        target = anim.clamp01((self._pause_deadline - now) / self._pause_total)
+        t0 = self._ring_t0
+        if t0 is None:
+            return target
+        k = (now - t0) / RING_CATCHUP_S
+        if k >= 1.0 or k < 0.0:
+            self._ring_t0 = None
+            return target
+        return anim.clamp01(anim.lerp(self._ring_from, target, anim.ease_out(k)))
+
     def _pause_fraction(self) -> float:
-        return anim.clamp01((self._pause_deadline - time.monotonic()) / self._pause_total)
+        return self._ring_value(self._clock())
+
+    def _pause_seconds_shown(self, now: float) -> float:
+        """Seconds the countdown text stands for: derived from the shown ring, so the two always agree."""
+        return self._ring_value(now) * self._pause_total
 
     def _dynamic_text(self, key: str) -> str:
         if key == "timer":
             return format_elapsed(time.monotonic() - self._started) if self._started is not None else ""
         if key == "countdown":
-            return t("island.countdown", seconds=countdown_seconds(self._pause_deadline - time.monotonic()))
+            return t("island.countdown", seconds=countdown_seconds(self._pause_seconds_shown(self._clock())))
         return ""
 
     def _arm_auto_hide(self, seconds: float) -> None:

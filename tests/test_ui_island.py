@@ -1228,3 +1228,122 @@ def test_mascot_in_states_animates_or_static(isl, motion):
         settle(isl)
         assert (isl._shown_view.icon, isl._shown_view.mood) == ("mascot", mood)
         assert not isl.grab().isNull()
+
+
+# ---- pause countdown: one deadline, ring and text always in step (fake clock) -------------------------
+
+
+class FakeClock:
+    def __init__(self, t: float = 1000.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+@pytest.fixture
+def clocked(qapp, motion, monkeypatch):
+    monkeypatch.setattr(mascot_mod, "user_mascot_dir", lambda: None)
+    made: list[Island] = []
+
+    def _make() -> tuple[Island, FakeClock]:
+        clock = FakeClock()
+        w = Island(IslandCfg(), clock=clock)
+        made.append(w)
+        return w, clock
+    yield _make
+    for w in made:
+        w.hide()
+        w.deleteLater()
+    qapp.processEvents()
+
+
+def shown_seconds(w: Island) -> int:
+    m = re.search(r"(\d+)", w._dynamic_text("countdown"))
+    assert m, w._dynamic_text("countdown")
+    return int(m.group(1))
+
+
+def assert_in_step(w: Island) -> None:
+    """The text is the ring times the pause length, rounded up: they can never disagree."""
+    ring = w._pause_fraction()
+    assert shown_seconds(w) == island_mod.countdown_seconds(ring * w._pause_total)
+
+
+def test_repeated_set_paused_does_not_restart_the_ring(clocked, motion):
+    """The reported bug: the app repeats set_paused(seconds_left) every 250 ms; the ring stayed almost
+    full while the text already said 1 s. Now both drain together over the whole pause."""
+    motion(False)
+    w, clock = clocked()
+    w.set_running("крок", "haiku", clock())
+    total, start = 30.0, clock.t
+    w.set_paused(total, total=total)
+    settle(w)
+    lay = w._layout
+    assert w._pause_fraction() == pytest.approx(1.0) and shown_seconds(w) == 30
+    for i in range(1, 117):                       # 29 s of app ticks
+        clock.t = start + i * 0.25
+        left = total - i * 0.25
+        w.set_paused(left, total=total)
+        assert w._pause_fraction() == pytest.approx(left / total, abs=1e-6)
+        assert_in_step(w)
+    assert w._layout is lay                       # repeats never re-lay out / restart the view
+    assert shown_seconds(w) == 1 and w._pause_fraction() == pytest.approx(1 / 30, abs=1e-6)
+
+
+def test_extended_pause_eases_the_ring_back_up(clocked, motion):
+    motion(False)
+    w, clock = clocked()
+    w.set_running("крок", "haiku", clock())
+    w.set_paused(30, total=30)
+    clock.t += 20
+    w.set_paused(10, total=30)
+    assert w._pause_fraction() == pytest.approx(1 / 3) and shown_seconds(w) == 10
+    w.set_paused(30, total=30)                    # the user moved the mouse again: full pause again
+    assert w._pause_fraction() == pytest.approx(1 / 3, abs=1e-6)   # no jump ...
+    assert shown_seconds(w) == 10                  # ... and the text agrees with the ring
+    assert w._loop.running
+    seen = []
+    for _ in range(7):                             # ... it eases up over RING_CATCHUP_S
+        clock.t += island_mod.RING_CATCHUP_S / 8
+        seen.append(w._pause_fraction())
+        assert_in_step(w)
+    assert all(b > a for a, b in zip(seen, seen[1:], strict=False)) and seen[0] > 1 / 3 and seen[-1] < 1.0
+    clock.t += island_mod.RING_CATCHUP_S
+    left = 30 - 2 * island_mod.RING_CATCHUP_S + island_mod.RING_CATCHUP_S / 8
+    assert w._pause_fraction() == pytest.approx(left / 30, abs=1e-6)
+    assert_in_step(w)
+    # reduce motion: an extension shows the new value at once
+    motion(True)
+    clock.t += 10
+    w.set_paused(5, total=30)
+    w.set_paused(30, total=30)
+    assert w._pause_fraction() == pytest.approx(1.0) and shown_seconds(w) == 30
+
+
+def test_pause_total_defaults_to_the_longest_seen(clocked):
+    w, clock = clocked()
+    w.set_running("крок", "haiku", clock())
+    w.set_paused(10)
+    clock.t += 1
+    w.set_paused(9)
+    assert w._pause_fraction() == pytest.approx(0.9) and shown_seconds(w) == 9
+    clock.t += 7.5
+    w.set_paused(1.5)
+    assert w._pause_fraction() == pytest.approx(0.15) and shown_seconds(w) == 2
+    clock.t += 1.5
+    assert w._pause_fraction() == 0.0 and shown_seconds(w) == 0
+
+
+def test_tray_pause_repeats_keep_no_countdown(clocked):
+    from hotkey_agent.i18n import t
+
+    w, clock = clocked()
+    w.set_running("крок", "haiku", clock())
+    for _ in range(5):
+        clock.t += 0.25
+        w.set_paused(30, title=t("island.tray_paused"), countdown=False, total=30)
+    assert [x.key for x in w._shown_view.texts] == [""]
+    assert not w._loop.running and not w._tick.isActive()
+    w.set_paused(30, total=30)                     # back to the user-input pause: the countdown again
+    assert [x.key for x in w._shown_view.texts] == ["", "countdown"] and shown_seconds(w) == 30

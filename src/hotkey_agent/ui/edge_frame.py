@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import QRect, Qt, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QRect, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QScreen
 from PySide6.QtWidgets import QWidget
 
+from hotkey_agent.ui import theme
 from hotkey_agent.win32 import window_style
 
 log = logging.getLogger(__name__)
 
 THICKNESS = 3  # logical px
-DEFAULT_COLOR = QColor(0, 120, 215)
+DEFAULT_COLOR = theme.qcolor(theme.ACCENT)
+PULSE_COLOR = theme.qcolor(theme.ACCENT_SOFT)
 
 
 class _EdgeWindow(QWidget):
@@ -99,6 +101,10 @@ class EdgeFrame:
 
     def set_color(self, color: QColor) -> None:
         self._color = QColor(color)
+        if self._anim is not None:  # restart so the pulse interpolates from the new base colour
+            self._stop_pulse()
+            self._start_pulse()
+            return
         for w in self.windows():
             w.set_color(self._color)
 
@@ -148,12 +154,13 @@ class EdgeFrame:
         if not self._pulse or self._anim is not None or _reduce_motion():
             return
         anim = QVariantAnimation()
-        anim.setStartValue(1.0)
-        anim.setKeyValueAt(0.5, 0.55)
-        anim.setEndValue(1.0)
-        anim.setDuration(2200)
+        anim.setStartValue(QColor(self._color))
+        anim.setKeyValueAt(0.5, QColor(PULSE_COLOR))
+        anim.setEndValue(QColor(self._color))
+        anim.setDuration(max(2 * theme.ANIM_PULSE_MS, 1))
+        anim.setEasingCurve(QEasingCurve.Type.InOutSine)
         anim.setLoopCount(-1)
-        anim.valueChanged.connect(self._set_opacity)
+        anim.valueChanged.connect(self._set_pulse_color)
         anim.start()
         self._anim = anim
 
@@ -161,11 +168,12 @@ class EdgeFrame:
         if self._anim is not None:
             self._anim.stop()
             self._anim = None
-        self._set_opacity(1.0)
+        self._set_pulse_color(self._color)
 
-    def _set_opacity(self, value) -> None:
+    def _set_pulse_color(self, value) -> None:
+        c = QColor(value)
         for w in self.windows():
-            w.setWindowOpacity(float(value))
+            w.set_color(c)
 
 
 def _reduce_motion() -> bool:

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from hotkey_agent.actions import Action
 from hotkey_agent.i18n import t
 from hotkey_agent.macros import describe_actions, validate_name
+from hotkey_agent.ui import style
 
 
 class MacroSaveDialog(QDialog):
@@ -32,11 +33,14 @@ class MacroSaveDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(t("macro.save_title"))
         self.setMinimumWidth(480)
+        style.apply(self)
         self._kind = kind
         self._has_powershell = kind == "replay" and any(a.kind == "powershell" for a in actions)
         self._name: str | None = None
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(style.MARGIN, style.MARGIN, style.MARGIN, style.MARGIN)
+        layout.setSpacing(style.SPACING)
 
         self.command_label = QLabel(command)
         self.command_label.setWordWrap(True)
@@ -46,6 +50,7 @@ class MacroSaveDialog(QDialog):
         self.kind_label = QLabel(f"{t('macro.kind')}: {t(kind_key)}")
         self.kind_hint = QLabel(t(f"{kind_key}_hint"))
         self.kind_hint.setWordWrap(True)
+        style.set_role(self.kind_hint, "muted")
         layout.addWidget(self.kind_label)
         layout.addWidget(self.kind_hint)
 
@@ -63,7 +68,7 @@ class MacroSaveDialog(QDialog):
             if self._has_powershell:
                 self.warning_label = QLabel(t("macro.confirm_powershell"))
                 self.warning_label.setWordWrap(True)
-                self.warning_label.setStyleSheet("color: #b00020;")
+                style.set_role(self.warning_label, "warning")
                 layout.addWidget(self.warning_label)
                 self.review_check = QCheckBox(t("macro.reviewed"))
                 self.review_check.toggled.connect(self._update_state)
@@ -75,13 +80,14 @@ class MacroSaveDialog(QDialog):
         self.name_edit.textChanged.connect(self._update_state)
         layout.addWidget(self.name_edit)
         self.name_error = QLabel()
-        self.name_error.setStyleSheet("color: #b00020;")
+        style.set_role(self.name_error, "error")
         layout.addWidget(self.name_error)
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         self.save_button = QPushButton(t("macro.save"))
         self.save_button.setDefault(True)
+        style.mark_primary(self.save_button)
         self.cancel_button = QPushButton(t("macro.cancel"))
         self.save_button.clicked.connect(self._on_save)
         self.cancel_button.clicked.connect(self.reject)

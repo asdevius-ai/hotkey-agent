@@ -75,3 +75,24 @@ def test_screen_change_resyncs(app):
     ef._on_screens_changed()
     assert len(ef.windows()) == n
     ef.hide_frame()
+
+
+def test_default_color_is_accent(app):
+    from hotkey_agent.ui import theme
+    ef = EdgeFrame(pulse=False)
+    ef.show_frame()
+    assert all(w._color == QColor(theme.ACCENT) for w in ef.windows())
+    ef.hide_frame()
+
+
+def test_pulse_moves_between_accent_and_soft(app, monkeypatch):
+    import hotkey_agent.ui.edge_frame as m
+    from hotkey_agent.ui import theme
+    monkeypatch.setattr(m, "_reduce_motion", lambda: False)
+    ef = EdgeFrame(pulse=True)
+    ef.show_frame()
+    assert ef._anim is not None
+    ef._anim.setCurrentTime(theme.ANIM_PULSE_MS)  # half way: ACCENT_SOFT
+    assert ef.windows()[0]._color == QColor(theme.ACCENT_SOFT)
+    ef.hide_frame()
+    assert ef._anim is None

@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QBrush, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from hotkey_agent.history import HistoryDB, HistoryRecord
 from hotkey_agent.i18n import t
+from hotkey_agent.ui import style, theme
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,14 @@ def _format_ts(ts: str) -> str:
         return datetime.fromisoformat(ts).strftime("%Y-%m-%d %H:%M")
     except ValueError:
         return ts
+
+
+def _status_color(status: str) -> str:
+    if status == "success":
+        return theme.SUCCESS
+    if status == "error":
+        return theme.ERROR
+    return theme.TEXT_MUTED
 
 
 def _format_duration(ms: int) -> str:
@@ -80,10 +89,18 @@ class HistoryModel(QAbstractTableModel):
         return None
 
     def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or role != Qt.ItemDataRole.DisplayRole:
+        if not index.isValid():
             return None
         r = self._records[index.row()]
         col = _COLUMNS[index.column()]
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if col == "status":
+                return QBrush(theme.qcolor(_status_color(r.status)))
+            if col in ("time", "model", "duration"):
+                return QBrush(theme.qcolor(theme.TEXT_MUTED))
+            return None
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
         if col == "time":
             return _format_ts(r.ts)
         if col == "command":
@@ -105,6 +122,7 @@ class HistoryWindow(QWidget):
         self._db = db
         self.setWindowTitle(t("history.title"))
         self.resize(900, 600)
+        style.apply(self)
 
         self.search_box = QLineEdit()
         self.search_box.setPlaceholderText(t("history.search_placeholder"))
@@ -149,7 +167,14 @@ class HistoryWindow(QWidget):
         buttons.addStretch(1)
         buttons.addWidget(self.clear_button)
 
+        style.set_role(self.details_title, "title")
+        style.set_role(self.details_meta, "muted")
+        style.set_role(self.empty_label, "muted")
+        style.mark_primary(self.repeat_button)
+        buttons.setSpacing(style.SPACING)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(style.MARGIN, style.MARGIN, style.MARGIN, style.MARGIN)
+        layout.setSpacing(style.SPACING)
         layout.addWidget(self.search_box)
         layout.addWidget(self.table, 3)
         layout.addWidget(self.empty_label)

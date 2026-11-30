@@ -149,3 +149,17 @@ def test_non_table_section_uses_defaults(tmp_path, caplog):
     assert cfg.island == Config().island and cfg.cdp == Config().cdp
     assert cfg.pause.enabled is False
     assert "[island]" in caplog.text
+
+
+def test_session_speed_defaults(tmp_path):
+    s = Config().session
+    assert s.idle_rotate_minutes == 0 and s.max_turns_per_process == 30
+    assert s.max_context_tokens == 150_000 and s.warmup is True
+    p = tmp_path / "c.toml"
+    p.write_text("[session]\nidle_rotate_minutes = 0\nmax_context_tokens = -5\nwarmup = false\n", encoding="utf-8")
+    cfg = load_config(p)
+    assert cfg.session.idle_rotate_minutes == 0          # 0 = disabled, not clamped up
+    assert cfg.session.max_context_tokens == 0           # clamped to the "disabled" floor
+    assert cfg.session.warmup is False
+    p.write_text("[session]\nidle_rotate_minutes = 10\n", encoding="utf-8")
+    assert load_config(p).session.idle_rotate_minutes == 10  # users can still turn idle rotation on

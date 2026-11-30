@@ -7,6 +7,13 @@ into other programs. If the proxy itself dies without stdin EOF, the GUI-side cl
 (kill_infra_tree while claude lives, else its infrastructure snapshot) reaches the upstream.
 Upstream stderr is dropped unless tool-call logging is on (then DEBUG); only a line counter and the last
 exception class name are kept for the exit log line.
+
+Faster start: when the proxy asks for ``uvx ... --from windows-mcp==<ver> windows-mcp <args>`` and windows-mcp
+is installed as a uv tool AT THAT EXACT VERSION (``uv tool install --python 3.14 windows-mcp==<ver>``), the
+tool's own ``windows-mcp.exe`` is started instead (no uv resolve / cache check / environment setup on every
+start). The version pin stays enforced: the version is read from the tool environment's package metadata
+and a mismatch (or anything unreadable) falls back to uvx. If the installed tool fails to start or dies
+before it answered ``initialize``, the rest of this proxy process uses uvx.
 """
 
 from __future__ import annotations
@@ -16,10 +23,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from hotkey_agent import procutil
@@ -34,6 +43,135 @@ MAX_LINE_BYTES = 64 * 1024 * 1024
 
 class UpstreamError(Exception):
     """The upstream process is not running, died, or did not answer in time."""
+
+
+# ---- installed windows-mcp tool (faster start than uvx) -------------------------------------------------
+
+TOOL_NAME = "windows-mcp"
+_DIST_DIR_RE = re.compile(r"windows_mcp-(\d+(?:\.\d+){1,3})\.dist-info", re.IGNORECASE)
+_PIN_RE = re.compile(r"windows-mcp==(\d+(?:\.\d+){1,3})", re.IGNORECASE)
+UV_QUERY_TIMEOUT_S = 5.0
+_installed_tool_failed = False  # set once the installed tool misbehaved in this process: use uvx from then on
+
+
+def _default_tool_dirs(env: dict[str, str]) -> list[Path]:
+    """uv's tool directory: ``UV_TOOL_DIR`` or the default (``%APPDATA%\\uv\\tools`` on Windows, verified with
+    ``uv tool dir`` for uv 0.13; ``$XDG_DATA_HOME/uv/tools`` / ``~/.local/share/uv/tools`` elsewhere)."""
+    out: list[Path] = []
+    if env.get("UV_TOOL_DIR"):
+        out.append(Path(env["UV_TOOL_DIR"]))
+    if sys.platform == "win32":
+        if env.get("APPDATA"):
+            out.append(Path(env["APPDATA"]) / "uv" / "tools")
+    else:
+        base = Path(env["XDG_DATA_HOME"]) if env.get("XDG_DATA_HOME") else Path.home() / ".local" / "share"
+        out.append(base / "uv" / "tools")
+    return out
+
+
+def _uv_tool_dir(uv: str | None) -> Path | None:
+    """Ask ``uv tool dir`` (covers custom configurations); None when uv is missing or fails."""
+    exe = uv or shutil.which("uv")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run([exe, "tool", "dir"], capture_output=True, text=True, timeout=UV_QUERY_TIMEOUT_S,
+                              stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                              creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    line = (proc.stdout or "").strip().splitlines()
+    return Path(line[-1].strip()) if proc.returncode == 0 and line else None
+
+
+def installed_tool_version(tool_env: Path) -> str | None:
+    """Version of the windows-mcp package inside a uv tool environment, from its dist-info METADATA."""
+    site = tool_env / "Lib" / "site-packages"
+    if not site.is_dir():
+        site_root = tool_env / "lib"  # POSIX layout: lib/pythonX.Y/site-packages
+        found = sorted(site_root.glob("python*/site-packages")) if site_root.is_dir() else []
+        if not found:
+            return None
+        site = found[0]
+    versions: set[str] = set()
+    try:
+        entries = list(site.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        m = _DIST_DIR_RE.fullmatch(entry.name)
+        if not m:
+            continue
+        try:
+            meta = (entry / "METADATA").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        declared = next((ln.split(":", 1)[1].strip() for ln in meta.splitlines()
+                         if ln.lower().startswith("version:")), None)
+        if declared != m.group(1):
+            return None  # inconsistent metadata: do not trust it
+        versions.add(declared)
+    return versions.pop() if len(versions) == 1 else None  # none or several dist-infos: unknown
+
+
+def _tool_exe(tool_env: Path) -> Path | None:
+    for cand in (tool_env / "Scripts" / f"{TOOL_NAME}.exe", tool_env / "bin" / TOOL_NAME):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def find_installed_windows_mcp(version: str, env: dict[str, str] | None = None, *,
+                               uv: str | None = None, query_uv: bool = True) -> Path | None:
+    """``windows-mcp.exe`` of a uv-installed windows-mcp tool whose package version is exactly ``version``.
+
+    The exe inside the tool environment is used (not the copy in ``~/.local/bin``): it belongs to the same
+    environment whose metadata was checked. Returns None when it is not installed, has another version or
+    cannot be verified."""
+    env = dict(os.environ if env is None else env)
+    dirs = _default_tool_dirs(env)
+    if query_uv and not any((d / TOOL_NAME).is_dir() for d in dirs):
+        queried = _uv_tool_dir(uv)
+        if queried is not None:
+            dirs.append(queried)
+    for d in dirs:
+        tool_env = d / TOOL_NAME
+        if not tool_env.is_dir():
+            continue
+        found = installed_tool_version(tool_env)
+        if found != version:
+            if found is not None:
+                log.info("installed windows-mcp tool has version %s, pinned %s: using uvx", found, version)
+            continue
+        exe = _tool_exe(tool_env)
+        if exe is not None:
+            return exe
+    return None
+
+
+def pinned_version(argv: list[str]) -> tuple[str, int] | None:
+    """(version, index of the ``windows-mcp`` command) for ``uvx ... --from windows-mcp==<ver> windows-mcp ...``."""
+    try:
+        i = argv.index("--from")
+        m = _PIN_RE.fullmatch(argv[i + 1])
+        j = argv.index(TOOL_NAME, i + 2)
+    except (ValueError, IndexError):
+        return None
+    return (m.group(1), j) if m else None
+
+
+def prefer_installed_tool(argv: list[str],
+                          finder: Callable[[str], Path | None] | None = None) -> list[str]:
+    """``[uvx, ..., --from, windows-mcp==V, windows-mcp, *rest]`` -> ``[<installed windows-mcp.exe>, *rest]``
+    when windows-mcp V is installed as a uv tool; any other argv (or no matching install) is returned as is."""
+    pin = pinned_version(argv)
+    if pin is None or _installed_tool_failed:
+        return list(argv)
+    version, j = pin
+    exe = (finder or find_installed_windows_mcp)(version)
+    if exe is None:
+        return list(argv)
+    return [str(exe), *argv[j + 1:]]
 
 
 # The MCP Python SDK serializes responses as {"jsonrpc":"2.0","id":N,"result":...} (field order).
@@ -68,8 +206,12 @@ class Upstream:
 
     def __init__(self, argv: list[str], env: dict[str, str],
                  on_request: Callable[[dict], None], on_notification: Callable[[dict], None],
-                 on_exit: Callable[[Upstream], None], *, log_stderr: bool = False) -> None:
-        self.argv = list(argv)
+                 on_exit: Callable[[Upstream], None], *, log_stderr: bool = False,
+                 tool_finder: Callable[[str], Path | None] | None = None) -> None:
+        self.argv = list(argv)  # as requested (uvx form); launch_argv is what was really started
+        self.launch_argv = list(argv)
+        self.via_installed_tool = False
+        self._tool_finder = tool_finder
         self.env = dict(env)
         # stderr may echo typed text / screen content: logged (DEBUG) only when tool-call logging is on.
         self.log_stderr = log_stderr
@@ -98,16 +240,34 @@ class Upstream:
         return self.proc is not None and not self._dead
 
     def start(self) -> None:
+        global _installed_tool_failed
         flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        try:
-            self.proc = subprocess.Popen(
-                self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=self.env, creationflags=flags,
-            )
-        except (OSError, ValueError) as e:
+        candidates = [list(self.argv)]
+        preferred = prefer_installed_tool(self.argv, self._tool_finder)
+        if preferred != self.argv:
+            candidates.insert(0, preferred)
+        error: Exception | None = None
+        for argv in candidates:
+            try:
+                self.proc = subprocess.Popen(
+                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=self.env, creationflags=flags,
+                )
+            except (OSError, ValueError) as e:
+                error = e
+                if argv is not candidates[-1]:
+                    _installed_tool_failed = True
+                    log.warning("installed windows-mcp did not start (%s); using uvx", type(e).__name__)
+                continue
+            self.launch_argv = argv
+            self.via_installed_tool = argv is not candidates[-1]
+            break
+        if self.proc is None:
             self._dead = True
-            raise UpstreamError(f"cannot start upstream ({type(e).__name__})") from e
-        log.info("upstream started pid=%s", self.proc.pid)
+            name = type(error).__name__ if error is not None else "unknown"
+            raise UpstreamError(f"cannot start upstream ({name})") from error
+        log.info("upstream started pid=%s (%s)", self.proc.pid,
+                 "installed windows-mcp tool" if self.via_installed_tool else Path(self.launch_argv[0]).name)
         threading.Thread(target=self._read_stdout, name="upstream-stdout", daemon=True).start()
         threading.Thread(target=self._read_stderr, name="upstream-stderr", daemon=True).start()
 
@@ -251,6 +411,7 @@ class Upstream:
 
     def _mark_dead(self) -> None:
         """Called once by the stdout reader at EOF."""
+        global _installed_tool_failed
         with self._lock:
             self._dead = True
             pending = list(self._pending.values())
@@ -266,6 +427,9 @@ class Upstream:
             return
         log.warning("upstream exited unexpectedly code=%s (stderr: %d lines, last error: %s)", code,
                     self.stderr_lines, self.stderr_last_error or "-")
+        if self.via_installed_tool and not self.initialized:
+            _installed_tool_failed = True  # a broken tool install must not cost the restart: uvx from now on
+            log.warning("installed windows-mcp died before initialize; next start uses uvx")
         self._kill_now()  # stdout closed: whatever is left of the tree must not linger
         try:
             self._on_exit(self)

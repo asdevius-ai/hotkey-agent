@@ -299,3 +299,64 @@ def test_long_input_skips_user_rules(tmp_path):
     fp = _group_rules(tmp_path)
     assert fp.match("скажи " + "а" * 100) is not None
     assert fp.match("скажи " + "а" * 600) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "rule"),
+    [
+        ("скріншот", [("hotkey", "win+shift+s")], "screenshot"),
+        ("Зроби скріншот", [("hotkey", "win+shift+s")], "screenshot"),
+        ("знімок екрана", [("hotkey", "win+shift+s")], "screenshot"),
+        ("заблокуй комп'ютер", [("powershell", "rundll32.exe 'user32.dll,LockWorkStation'")], "lock"),
+        ("Заблокуй комп’ютер", [("powershell", "rundll32.exe 'user32.dll,LockWorkStation'")], "lock"),
+        ("заблокуй пк", [("powershell", "rundll32.exe 'user32.dll,LockWorkStation'")], "lock"),
+        ("відкрий диспетчер завдань", [("hotkey", "ctrl+shift+esc")], "task_manager"),
+        ("диспетчер завдань", [("hotkey", "ctrl+shift+esc")], "task_manager"),
+        ("відкрий параметри", [("hotkey", "win+i")], "settings"),
+        ("Відкрий параметри Windows", [("hotkey", "win+i")], "settings"),
+        ("відкрий налаштування windows", [("hotkey", "win+i")], "settings"),
+        ("відкрий провідник", [("hotkey", "win+e")], "explorer"),
+        ("запусти файловий провідник", [("hotkey", "win+e")], "explorer"),
+        ("згорни вікно", [("window", "minimize")], "minimize"),
+        ("згорни", [("window", "minimize")], "minimize"),
+        ("закрий вікно", [("wait", 0.15), ("hotkey", "alt+f4")], "close_window"),
+        ("закрий це вікно", [("wait", 0.15), ("hotkey", "alt+f4")], "close_window"),
+        ("новий робочий стіл", [("hotkey", "ctrl+win+d")], "new_desktop"),
+        ("створи новий робочий стіл", [("hotkey", "ctrl+win+d")], "new_desktop"),
+        ("відкрий буфер обміну", [("hotkey", "win+v")], "clipboard_history"),
+        ("покажи історію буфера обміну", [("hotkey", "win+v")], "clipboard_history"),
+        ("журнал буфера обміну", [("hotkey", "win+v")], "clipboard_history"),
+        ("емодзі", [("hotkey", "win+period")], "emoji"),
+        ("відкрий панель емодзі", [("hotkey", "win+period")], "emoji"),
+    ],
+)
+def test_more_builtins(fp, text, expected, rule):
+    m = fp.match(text)
+    assert m is not None, text
+    assert m.rule_name == rule and kv(m) == expected and m.reply
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "згорни все",                       # still minimize_all, not minimize
+        "закрий",                            # too vague: goes to Claude
+        "закрий блокнот",                    # a specific app: Claude
+        "відкрий налаштування",              # app settings or Windows settings? Claude decides
+        "відкрий провідник і знайди файл",   # multi-intent
+        "заблокуй",
+    ],
+)
+def test_more_builtins_do_not_overmatch(fp, text):
+    m = fp.match(text)
+    assert m is None or m.rule_name == "minimize_all", (text, m)
+
+
+def test_builtin_hotkeys_and_actions_are_valid():
+    from hotkey_agent import actions
+
+    for rule in fast_path._BUILTIN_RULES:
+        for spec in ("win+shift+s", "ctrl+shift+esc", "win+i", "win+e", "ctrl+win+d", "win+v", "win+period",
+                     "alt+f4"):
+            actions.parse_hotkey(spec)  # raises on an unknown key name
+        assert rule.name

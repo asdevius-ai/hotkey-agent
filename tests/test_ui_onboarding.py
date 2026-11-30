@@ -19,6 +19,12 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.fixture(autouse=True)
+def no_installed_tool(monkeypatch):
+    """Hermetic: never look at the real uv tool directory."""
+    monkeypatch.setattr(ob.upstream, "find_installed_windows_mcp", lambda version, **kw: None)
+
+
 @pytest.fixture
 def cfg():
     c = Config()
@@ -135,11 +141,90 @@ def test_windows_mcp(cfg, monkeypatch):
     assert not ob.check_windows_mcp(cfg).ok
 
 
-def test_run_all(cfg, monkeypatch):
+def test_run_all(cfg, monkeypatch, tmp_path):
     out = json.dumps({"loggedIn": True, "authMethod": "claude.ai"})
     _patch_run(monkeypatch, lambda *a, **k: _proc(out))
     results = ob.run_all(cfg)
-    assert len(results) == 4 and all(r.ok for r in results)
+    assert len(results) == 5 and all(r.ok for r in results[:4])
+    assert not results[4].ok and results[4].optional  # windows-mcp not installed as a tool: optional
+    exe = tmp_path / "windows-mcp.exe"
+    monkeypatch.setattr(ob.upstream, "find_installed_windows_mcp", lambda version, **kw: exe)
+    assert all(r.ok for r in ob.run_all(cfg))
+
+
+def test_windows_mcp_uses_installed_tool(cfg, monkeypatch, tmp_path):
+    exe = tmp_path / "windows-mcp.exe"
+    asked = []
+    monkeypatch.setattr(ob.upstream, "find_installed_windows_mcp", lambda version, **kw: asked.append(version) or exe)
+    seen = []
+    _patch_run(monkeypatch, lambda argv, **kw: seen.append(argv) or _proc("usage"))
+    assert ob.check_windows_mcp(cfg).ok
+    assert seen == [[str(exe), "--help"]] and asked == [cfg.tools.windows_mcp_version]
+
+
+def test_windows_mcp_tool_check(cfg, monkeypatch, tmp_path):
+    monkeypatch.setattr(ob, "_uv_exe", lambda c: "uv.exe")
+    r = ob.check_windows_mcp_tool(cfg)
+    assert not r.ok and r.optional and r.action == ob.ACTION_INSTALL_MCP
+    assert r.fix == "uv tool install --python 3.14 windows-mcp==0.9.0" and r.fix in r.message
+    monkeypatch.setattr(ob, "_uv_exe", lambda c: None)
+    assert ob.check_windows_mcp_tool(cfg).action == ""  # no uv: only the command to copy
+    monkeypatch.setattr(ob.upstream, "find_installed_windows_mcp", lambda version, **kw: tmp_path / "w.exe")
+    ok = ob.check_windows_mcp_tool(cfg)
+    assert ok.ok and ok.optional
+
+
+def test_install_windows_mcp(cfg, monkeypatch, tmp_path):
+    monkeypatch.setattr(ob, "_uv_exe", lambda c: "C:/uv/uv.exe")
+    seen = []
+    installed = []
+
+    def run(argv, **kw):
+        seen.append((argv, kw))
+        installed.append(1)
+        return _proc("Installed 1 executable: windows-mcp")
+
+    monkeypatch.setattr(ob.upstream, "find_installed_windows_mcp",
+                        lambda version, **kw: (tmp_path / "w.exe") if installed else None)
+    _patch_run(monkeypatch, run)
+    ok, msg = ob.install_windows_mcp(cfg)
+    assert ok and msg
+    argv, kw = seen[0]
+    assert argv == ["C:/uv/uv.exe", "tool", "install", "--python", "3.14", "windows-mcp==0.9.0"]
+    assert kw["timeout"] == ob.INSTALL_TIMEOUT_S and kw["creationflags"] == ob.CREATE_NO_WINDOW
+
+    installed.clear()
+    _patch_run(monkeypatch, lambda *a, **k: subprocess.CompletedProcess([], 2, stdout="", stderr="x\nerror: no net"))
+    ok, msg = ob.install_windows_mcp(cfg)
+    assert not ok and "error: no net" in msg
+    _patch_run(monkeypatch, lambda *a, **k: _proc("done"))  # succeeded but the pinned version is not there
+    assert not ob.install_windows_mcp(cfg)[0]
+    monkeypatch.setattr(ob, "_uv_exe", lambda c: None)
+    assert not ob.install_windows_mcp(cfg)[0]
+
+
+def test_dialog_install_button(app, cfg, monkeypatch):
+    import time
+
+    calls = []
+    monkeypatch.setattr(ob, "install_windows_mcp", lambda c: calls.append(c) or (True, "Встановлено"))
+    d = ob.OnboardingDialog(cfg)
+    rechecks = []
+    d.recheck_requested.connect(lambda: rechecks.append(1))
+    results = [ob.CheckResult(str(i), True, "ok", "") for i in range(4)]
+    results.append(ob.CheckResult("tool", False, "todo", "uv tool install x", optional=True,
+                                  action=ob.ACTION_INSTALL_MCP))
+    d.set_results(results)
+    row = d._rows[4]
+    assert not row["install"].isHidden() and d.summary_label.text() != ""  # optional: still all ok
+    assert row["icon"].text() == "!"
+    assert calls == []  # nothing runs without a click
+    row["install"].click()
+    deadline = time.monotonic() + 5
+    while not rechecks and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert calls == [cfg] and rechecks == [1]
 
 
 def test_dialog_set_results(app, cfg):
@@ -153,6 +238,7 @@ def test_dialog_set_results(app, cfg):
         ob.CheckResult("b", False, "bad", "claude auth login"),
         ob.CheckResult("c", True, "ok", ""),
         ob.CheckResult("d", True, "ok", ""),
+        ob.CheckResult("e", True, "ok", ""),
     ])
     assert d.recheck_button.isEnabled()
     rows = d._rows
@@ -161,5 +247,6 @@ def test_dialog_set_results(app, cfg):
     rows[1]["copy"].click()
     assert QGuiApplication.clipboard().text() == "claude auth login"
     assert d.summary_label.text() == ""
-    d.set_results([ob.CheckResult(str(i), True, "ok", "") for i in range(4)])
+    assert rows[1]["install"].isHidden()
+    d.set_results([ob.CheckResult(str(i), True, "ok", "") for i in range(5)])
     assert d.summary_label.text() != ""

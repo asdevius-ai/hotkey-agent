@@ -132,3 +132,44 @@ def test_cdp_tools_policy() -> None:
 def test_browser_type_line_breaks_need_confirm(args: dict, expected: bool) -> None:
     assert tp.is_destructive_call("BrowserType", args) is expected
     assert tp.is_destructive_call("BrowserClick", {"target_id": "A", "css_selector": "#q"}) is False
+
+
+def test_default_whitelist_is_the_small_task_set() -> None:
+    assert tp.DEFAULT_WHITELIST == ("Click", "Type", "Scroll", "Shortcut", "Wait", "Snapshot", "App", "PowerShell",
+                                    "Clipboard", "Process")
+    for dropped in ("Move", "WaitFor", "MultiSelect", "MultiEdit", "DisplayInventory"):
+        assert dropped not in tp.DEFAULT_WHITELIST
+        assert dropped in tp.KNOWN_UPSTREAM_TOOLS  # users can still re-enable it
+        assert dropped in tp.allowed_tools([*tp.DEFAULT_WHITELIST, dropped], vision=False)
+    assert set(tp.DEFAULT_WHITELIST) <= tp.KNOWN_UPSTREAM_TOOLS
+    # input tools stay pause-gated whether or not they are enabled by default
+    assert {"Move", "MultiSelect", "MultiEdit", "Click", "Type", "Shortcut", "App"} <= tp.PAUSE_TOOLS
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Блокнот", "Notepad"), (" блокноті ", "Notepad"), ("«Калькулятор»", "Calculator"), ("calc.exe", "Calculator"),
+    ("Провідник", "File Explorer"), ("Файловий провідник", "File Explorer"), ("Параметри", "Settings"),
+    ("Paint", "Paint"), ("Програма Paint", "Paint"), ("Термінал", "Terminal"), ("Диспетчер завдань", "Task Manager"),
+    ("Командний рядок", "Command Prompt"), ("Telegram", "Telegram"), ("", ""),
+])
+def test_normalize_app_name(name: str, expected: str) -> None:
+    assert tp.normalize_app_name(name) == expected
+
+
+def test_system_app_launchers() -> None:
+    assert tp.system_app_executable("Блокнот", "C:\\Windows") == "C:\\Windows\\System32\\notepad.exe"
+    assert tp.system_app_executable("калькулятор", "D:\\Win") == "D:\\Win\\System32\\calc.exe"
+    assert tp.system_app_executable("Paint") is None
+    assert tp.system_app_shortcut("Провідник") == "win+e"
+    assert tp.system_app_shortcut("параметри") == "win+i"
+    assert tp.system_app_shortcut("Telegram") is None
+    # the System32 path is launchable without confirmation (the fast way the system prompt recommends)
+    exe = tp.system_app_executable("Notepad", "C:\\Windows")
+    assert not tp.is_destructive_call("App", {"mode": "launch_executable", "executable": exe})
+
+
+@pytest.mark.parametrize("name", ["Термінал", "Terminal", "Command Prompt", "командний рядок", "cmd"])
+def test_shell_names_need_confirmation_in_any_language(name: str) -> None:
+    assert tp.is_destructive_call("App", {"mode": "launch", "name": name})
+    # normalising the name first never removes the confirmation
+    assert tp.is_destructive_call("App", {"mode": "launch", "name": tp.normalize_app_name(name)})

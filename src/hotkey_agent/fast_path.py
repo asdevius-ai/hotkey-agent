@@ -212,6 +212,61 @@ _BUILTIN_RULES: list[_Builtin] = [
         _static([("window", "maximize")], "fast.window_maximize"),
     ),
     _Builtin(
+        "minimize",  # after minimize_all: "згорни все" is handled there
+        _rx(r"згорни(?: це| поточне| активне)?(?: вікно)?"),
+        _static([("window", "minimize")], "fast.window_minimize"),
+    ),
+    _Builtin(
+        # Alt+F4 goes to the foreground window, i.e. the window that was active before the input box (the
+        # island hands the focus back on submit; the short wait covers that hand-over). Risk: with the
+        # desktop in front Alt+F4 opens the "shut down Windows" dialog (it still needs a confirmation).
+        "close_window",
+        _rx(r"закрий(?: це| поточне| активне)? вікно"),
+        _static([("wait", 0.15), ("hotkey", "alt+f4")], "fast.window_close"),
+    ),
+    _Builtin(
+        "screenshot",
+        _rx(r"(?:зроби )?(?:скріншот|скрін|знімок екрана)(?: екрана)?"),
+        _static([("hotkey", "win+shift+s")], "fast.screenshot"),
+    ),
+    _Builtin(
+        # A synthesized Win+L is ignored by Windows (the lock hotkey is handled before injected input), so
+        # LockWorkStation is called through rundll32; the argument is quoted so PowerShell keeps the comma.
+        "lock",
+        _rx(r"(?:заблокуй|заблокувати|блокуй) (?:комп[ʼ'’`]?ютер|пк|екран|windows)"),
+        _static([("powershell", "rundll32.exe 'user32.dll,LockWorkStation'")], "fast.lock"),
+    ),
+    _Builtin(
+        "task_manager",
+        _rx(rf"(?:{_OPEN} )?диспетчер завдань"),
+        _static([("hotkey", "ctrl+shift+esc")], "fast.task_manager"),
+    ),
+    _Builtin(
+        "settings",
+        _rx(rf"(?:{_OPEN} )?(?:параметри(?: windows| системи)?|налаштування (?:windows|системи))"),
+        _static([("hotkey", "win+i")], "fast.settings"),
+    ),
+    _Builtin(
+        "explorer",
+        _rx(rf"(?:{_OPEN} )?(?:файловий )?провідник"),
+        _static([("hotkey", "win+e")], "fast.explorer"),
+    ),
+    _Builtin(
+        "new_desktop",
+        _rx(r"(?:створи |відкрий |додай )?новий (?:віртуальний )?робочий стіл"),
+        _static([("hotkey", "ctrl+win+d")], "fast.new_desktop"),
+    ),
+    _Builtin(
+        "clipboard_history",
+        _rx(rf"(?:{_OPEN}|покажи) (?:історію |журнал )?буфер(?:а)? обміну|(?:історія|журнал) буфера обміну"),
+        _static([("hotkey", "win+v")], "fast.clipboard_history"),
+    ),
+    _Builtin(
+        "emoji",
+        _rx(rf"(?:(?:{_OPEN}|покажи) )?(?:панель )?(?:емодзі|емоджі|смайлики)"),
+        _static([("hotkey", "win+period")], "fast.emoji"),
+    ),
+    _Builtin(
         "open_url",
         _rx(rf"{_OPEN}(?: (?:сайт|сторінку|посилання))? (?P<url>\S+)"),
         _build_url,

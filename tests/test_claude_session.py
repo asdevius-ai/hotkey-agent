@@ -282,6 +282,19 @@ def test_system_prompt_file(home):
         assert needle in text
 
 
+def test_system_prompt_speed_rules():
+    text = SYSTEM_PROMPT_UK
+    # locale-independent fast launchers (Start-menu names are localised on a Ukrainian Windows)
+    assert 'executable="C:\\Windows\\System32\\notepad.exe"' in text
+    assert 'executable="C:\\Windows\\System32\\calc.exe"' in text
+    for shortcut in ('"win+e"', '"win+i"', '"ctrl+shift+esc"'):
+        assert shortcut in text
+    assert "Wait не довше 1 с" in text and "Не роби Snapshot одразу після дії" in text
+    assert "1-2 с" not in text
+    exe = 'C:\\Windows\\System32\\notepad.exe'
+    assert not tool_policy.is_destructive_call("App", {"mode": "launch_executable", "executable": exe})
+
+
 # ---------------------------------------------------------------------------------------------- with fake
 
 
@@ -611,8 +624,25 @@ def test_session_passes_log_tool_calls_to_process(make_mgr):
     assert mgr2._procs["haiku"].log_stderr is True
 
 
-def test_rotation_after_max_tasks(make_mgr):
-    mgr, rec = make_mgr(make_cfg(max_turns_per_process=2))
+def wait_pid_change(mgr: SessionManager, old: int, model: str = "haiku") -> int:
+    deadline = time.monotonic() + TIMEOUT
+    while mgr.process_pid(model) in (None, old) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    new = mgr.process_pid(model)
+    assert new not in (None, old), "process was not rotated"
+    return new
+
+
+def wait_warm(mgr: SessionManager, model: str = "haiku") -> None:
+    deadline = time.monotonic() + TIMEOUT
+    while not mgr.is_warm(model) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert mgr.is_warm(model), "warm-up did not finish"
+
+
+@pytest.mark.parametrize("warmup", [True, False])
+def test_rotation_after_max_tasks(make_mgr, warmup):
+    mgr, rec = make_mgr(make_cfg(max_turns_per_process=2, warmup=warmup))
     first = mgr.process_pid("haiku")
     first_tree = tree(first)
     mgr.submit("a", "x", "haiku")
@@ -620,8 +650,9 @@ def test_rotation_after_max_tasks(make_mgr):
     assert mgr.process_pid("haiku") == first
     mgr.submit("b", "x", "haiku")
     rec.finished("b")
-    second = mgr.process_pid("haiku")
-    assert second and second != first
+    wait_pid_change(mgr, first)  # with warm-up: swapped only once the replacement is warm
+    if warmup:
+        assert mgr.is_warm("haiku")
     wait_gone(first_tree)
     mgr.submit("c", "x", "haiku")
     fin = rec.finished("c")
@@ -629,20 +660,128 @@ def test_rotation_after_max_tasks(make_mgr):
     assert not [e for e in rec.events if isinstance(e, SessionStatus) and e.state in ("crashed", "restarting")]
 
 
-def test_idle_rotation(make_mgr, monkeypatch):
+def test_rotation_keeps_old_process_until_replacement_is_warm(make_mgr, monkeypatch):
+    # Every warm-up takes ~1 s (FAKE_CLAUDE_SCENARIO=slow); tasks pick the fast "answer" scenario.
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "slow")
+    monkeypatch.setenv("FAKE_CLAUDE_SLOW_S", "1.0")
+    mgr, rec = make_mgr(make_cfg(max_turns_per_process=1))
+    first = mgr.process_pid("haiku")
+    mgr.submit("a", "[scenario:answer] x", "haiku")   # queued behind the start-up warm-up
+    assert rec.finished("a").status == "success"
+    assert mgr.process_pid("haiku") == first          # the replacement is still warming
+    mgr.submit("b", "[scenario:answer] y", "haiku")   # served at once by the old, warm process
+    fin = rec.finished("b")
+    assert fin.status == "success" and fin.full == "Відповідь: y"
+    assert fin.duration_ms < 900
+    wait_pid_change(mgr, first)
+    assert not [e for e in rec.events if isinstance(e, TaskToolCall)]  # warm-up "Wait" calls stay hidden
+
+
+def test_rotation_by_context_tokens(make_mgr):
+    # fake_claude: every turn reports input 40 + cache creation 300 = 340 new context tokens.
+    mgr, rec = make_mgr(make_cfg(max_context_tokens=1000))
+    first = mgr.process_pid("haiku")
+    wait_warm(mgr)                                    # warm-up: 340
+    mgr.submit("a", "x", "haiku")                     # 680
+    rec.finished("a")
+    time.sleep(0.2)
+    assert mgr.process_pid("haiku") == first
+    mgr.submit("b", "x", "haiku")                     # 1020 >= 1000 -> rotate
+    rec.finished("b")
+    wait_pid_change(mgr, first)
+
+
+def test_no_idle_rotation_by_default(make_mgr, monkeypatch):
     monkeypatch.setattr(SessionManager, "MAINTENANCE_INTERVAL_S", 0.05)
-    mgr, rec = make_mgr(make_cfg(idle_rotate_minutes=0))
+    monkeypatch.setattr(SessionManager, "IDLE_UNIT_S", 0.001)
+    cfg = make_cfg()
+    assert cfg.session.idle_rotate_minutes == 0
+    mgr, rec = make_mgr(cfg)
+    first = mgr.process_pid("haiku")
+    mgr.submit("a", "x", "haiku")
+    rec.finished("a")
+    time.sleep(0.5)
+    assert mgr.process_pid("haiku") == first
+
+
+def test_idle_rotation_when_enabled(make_mgr, monkeypatch):
+    monkeypatch.setattr(SessionManager, "MAINTENANCE_INTERVAL_S", 0.05)
+    monkeypatch.setattr(SessionManager, "IDLE_UNIT_S", 0.001)
+    mgr, rec = make_mgr(make_cfg(idle_rotate_minutes=1))
     first = mgr.process_pid("haiku")
     time.sleep(0.3)
     assert mgr.process_pid("haiku") == first  # never used: nothing to rotate
     mgr.submit("a", "x", "haiku")
     rec.finished("a")
-    deadline = time.monotonic() + TIMEOUT
-    while mgr.process_pid("haiku") == first and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert mgr.process_pid("haiku") not in (None, first)
+    wait_pid_change(mgr, first)
     mgr.submit("b", "x", "haiku")
     assert rec.finished("b").status == "success"
+
+
+# ---------------------------------------------------------------------------------------------- warm-up
+
+
+def test_warmup_is_invisible(make_mgr):
+    mgr, rec = make_mgr()
+    wait_warm(mgr)
+    assert mgr.warmups == 1 and mgr.warmup_cost_usd == pytest.approx(TURN_COST)
+    time.sleep(0.1)
+    # Only session status events: no task events, no steps with the warm-up answer.
+    assert all(isinstance(e, SessionStatus) for e in rec.events), rec.events
+    mgr.submit("t1", "привіт", "haiku")
+    fin = rec.finished("t1")
+    assert fin.full == "Відповідь: привіт" and fin.cost_usd == pytest.approx(TURN_COST)
+    steps = [e.text for e in rec.events if isinstance(e, TaskStep)]
+    assert not [s for s in steps if cs.WARMUP_PROMPT in s or "ок" in s.split()]
+    assert mgr.process_pid("haiku") and mgr._procs["haiku"].tasks == 1  # the warm-up is not a task
+
+
+def test_submit_during_warmup_is_queued(make_mgr, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "slow")
+    monkeypatch.setenv("FAKE_CLAUDE_SLOW_S", "1.0")
+    mgr, rec = make_mgr()
+    assert not mgr.is_warm("haiku")
+    started = time.monotonic()
+    mgr.submit("t1", "[scenario:answer] швидко", "haiku")   # returns at once, prompt waits for warm-up
+    assert time.monotonic() - started < 0.5
+    rec.wait_for(lambda e: isinstance(e, TaskStarted) and e.task_id == "t1", timeout=0.5)  # before warm-up ends
+    with pytest.raises(Busy):
+        mgr.submit("t2", "x", "haiku")
+    fin = rec.finished("t1")
+    assert fin.status == "success" and fin.full == "Відповідь: швидко"
+    assert fin.tool_calls == [] and fin.cost_usd == pytest.approx(TURN_COST)
+    evs = rec.of_task("t1")
+    assert not [e for e in evs if isinstance(e, TaskToolCall)]
+    assert [e.text for e in evs if isinstance(e, TaskStep)] == [t("step.thinking"), "Відповідь: швидко"]
+    assert mgr.warmups == 1
+
+
+def test_cancel_task_waiting_for_warmup(make_mgr, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "hang")
+    mgr, rec = make_mgr()
+    pid = mgr.process_pid("haiku")
+    mgr.submit("t1", "[scenario:answer] x", "haiku")
+    mgr.cancel("t1")
+    fin = rec.finished("t1", timeout=5)
+    assert fin.status == "stopped"
+    wait_gone([pid])
+    rec.status("haiku", "ready")   # restarted (and warming again)
+    assert mgr.warmups == 0
+
+
+def test_warmup_disabled(make_mgr):
+    mgr, rec = make_mgr(make_cfg(warmup=False))
+    mgr.submit("t1", "x", "haiku")
+    assert rec.finished("t1").status == "success"
+    assert mgr.warmups == 0 and not mgr.is_warm("haiku")
+
+
+def test_lazy_model_gets_no_warmup(make_mgr):
+    mgr, rec = make_mgr()
+    wait_warm(mgr)
+    mgr.submit("t1", "x", "sonnet")      # spawned for this task: its own turn warms it up
+    assert rec.finished("t1").status == "success"
+    assert mgr.warmups == 1
 
 
 def test_shutdown_cleans_up(make_mgr):

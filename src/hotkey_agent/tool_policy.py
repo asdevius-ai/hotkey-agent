@@ -18,9 +18,11 @@ KNOWN_UPSTREAM_TOOLS = frozenset({
     "Notification", "DisplayInventory", "ControlStatus",
 })
 
+# What typical tasks need. Every tool definition is sent to the model on every turn, so a smaller default
+# set means a shorter prompt and faster answers. Move, WaitFor, MultiSelect, MultiEdit and DisplayInventory
+# are still known (and gated) and can be re-enabled by the user in the settings.
 DEFAULT_WHITELIST: tuple[str, ...] = (
-    "Click", "Type", "Scroll", "Move", "Shortcut", "Wait", "WaitFor", "Snapshot", "App", "PowerShell",
-    "Clipboard", "Process", "MultiSelect", "MultiEdit", "DisplayInventory",
+    "Click", "Type", "Scroll", "Shortcut", "Wait", "Snapshot", "App", "PowerShell", "Clipboard", "Process",
 )
 
 # Only allowed when the user enabled the screenshot/vision fallback.
@@ -75,7 +77,8 @@ _READ_MODES = frozenset({"read", "list", "search", "inspect", "info", "get", "qu
 def is_shell_program(name: str) -> bool:
     base = name.strip().strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
     base = re.sub(r"\.(exe|com|bat|cmd)$", "", base)
-    return base in SHELL_PROGRAMS or "powershell" in base or "terminal" in base or "командний" in base
+    return (base in SHELL_PROGRAMS or "powershell" in base or "terminal" in base or "термінал" in base
+            or "командний" in base or "command prompt" in base)
 
 
 def _is_system_exe(path: str) -> bool:
@@ -145,7 +148,9 @@ def is_destructive_call(tool: str, args: dict) -> bool:
             return not (_launch_is_safe(exe) or _is_system_exe(exe)) or is_shell_program(exe)
         if mode not in ("launch", "resize", "switch") or args.get("executable") or args.get("args"):
             return True
-        return mode == "launch" and is_shell_program(str(args.get("name") or ""))
+        name = str(args.get("name") or "")
+        # Check the alias too, so a later name normalisation can never turn a guarded name into an unguarded one.
+        return mode == "launch" and (is_shell_program(name) or is_shell_program(normalize_app_name(name)))
     if tool == "BrowserType":
         # A line break may submit a form / send a message. (Typing into a password field is detected by the
         # proxy over CDP: it needs the live page.)
@@ -186,3 +191,69 @@ def agent_tools(whitelist: list[str] | tuple[str, ...], vision: bool, cdp: bool)
 
 def claude_tool_name(tool: str) -> str:
     return f"mcp__{MCP_SERVER_NAME}__{tool}"
+
+
+# ---- application names ---------------------------------------------------------------------------------
+
+# Ukrainian (and a few common English) spellings of Windows inbox apps -> canonical English Start-menu name.
+# NOTE (verified against windows-mcp 0.9.0, desktop/service.py `launch_app`): App(mode="launch") fuzzy-matches
+# the name (score cutoff 70) against Get-StartApps / shell:AppsFolder display names, which are LOCALISED
+# (on a Ukrainian Windows they are "Блокнот", "Калькулятор", "Файловий провідник", ...). So the canonical
+# English name is for recognising an app, not something to blindly send to windows-mcp on every system;
+# `system_app_executable` / `system_app_shortcut` give locale-independent ways to start the common ones.
+APP_ALIASES: dict[str, str] = {
+    "блокнот": "Notepad", "блокноті": "Notepad", "блокнота": "Notepad", "notepad": "Notepad",
+    "калькулятор": "Calculator", "калькуляторі": "Calculator", "калькулятора": "Calculator",
+    "calculator": "Calculator", "calc": "Calculator",
+    "провідник": "File Explorer", "файловий провідник": "File Explorer", "провіднику": "File Explorer",
+    "explorer": "File Explorer", "file explorer": "File Explorer",
+    "параметри": "Settings", "параметри windows": "Settings", "налаштування windows": "Settings",
+    "settings": "Settings",
+    "paint": "Paint", "пейнт": "Paint", "програма paint": "Paint", "mspaint": "Paint",
+    "термінал": "Terminal", "terminal": "Terminal", "windows terminal": "Terminal",
+    "диспетчер завдань": "Task Manager", "task manager": "Task Manager", "taskmgr": "Task Manager",
+    "командний рядок": "Command Prompt", "command prompt": "Command Prompt",
+    "ножиці": "Snipping Tool", "snipping tool": "Snipping Tool",
+}
+
+# Canonical name -> program in %SystemRoot%\System32 that starts it (launch_executable needs a full path and
+# starts instantly, without windows-mcp's Start-menu search and window-title wait).
+SYSTEM_APP_EXES: dict[str, str] = {"Notepad": "notepad.exe", "Calculator": "calc.exe",
+                                   "Task Manager": "taskmgr.exe"}
+# Canonical name -> Windows shortcut that opens it (instant, language independent).
+SYSTEM_APP_SHORTCUTS: dict[str, str] = {"File Explorer": "win+e", "Settings": "win+i",
+                                        "Task Manager": "ctrl+shift+esc"}
+
+
+def _app_key(name: str) -> str:
+    s = " ".join(str(name or "").replace("«", " ").replace("»", " ").split()).strip(" '\"`.").casefold()
+    return re.sub(r"\.exe$", "", s)
+
+
+def normalize_app_name(name: str) -> str:
+    """Canonical English name of a known Windows app ("Блокнот" -> "Notepad"); unknown names unchanged.
+
+    Pure helper meant for the MCP proxy (not wired in yet). See the APP_ALIASES note: on a localised Windows
+    the English name is NOT what windows-mcp's App(mode="launch") matches, so do not rewrite launch calls
+    with it; use `system_app_executable` / `system_app_shortcut` instead.
+    """
+    if not isinstance(name, str):
+        return name
+    return APP_ALIASES.get(_app_key(name), name)
+
+
+def system_app_executable(name: str, system_root: str | None = None) -> str | None:
+    """Full path of the System32 program that starts this app (Notepad -> <SystemRoot>/System32/notepad.exe)."""
+    import os
+    from pathlib import PureWindowsPath
+
+    exe = SYSTEM_APP_EXES.get(normalize_app_name(name))
+    if exe is None:
+        return None
+    root = system_root or os.environ.get("SYSTEMROOT", r"C:\Windows")
+    return str(PureWindowsPath(root) / "System32" / exe)
+
+
+def system_app_shortcut(name: str) -> str | None:
+    """Keyboard shortcut that opens this app on any Windows language (File Explorer -> "win+e"), or None."""
+    return SYSTEM_APP_SHORTCUTS.get(normalize_app_name(name))

@@ -228,6 +228,24 @@ must report per-task deltas (and reset the baseline when a process is replaced).
 once or per turn; do not block on it. A `success` result can still have `is_error: true`
 (e.g. "Not logged in"), and that must map to status `error`.
 
+### 7a. Speed (implemented 2026-11-30, binding)
+* No idle rotation by default (`session.idle_rotate_minutes = 0`); a process rotates after
+  `max_turns_per_process` tasks or when its context estimate (sum of per-turn input + cache-creation tokens)
+  reaches `session.max_context_tokens` (150k). Rotation starts a warmed standby and swaps when it is ready.
+* Warm-up (`session.warmup = True`): one hidden turn right after a process starts (app start, restarts,
+  standby) so MCP is connected and the prompt cache primed; never reaches the sink/history; a submit during
+  warm-up is queued behind it. `SessionManager.is_warm(model)`.
+* `mcp_proxy/upstream.py` launches an installed `windows-mcp` tool exe (uv tool dir) when its version equals
+  the pin, else falls back to `uvx --python 3.14 --from windows-mcp==<ver>`. Onboarding offers
+  `uv tool install --python 3.14 windows-mcp==<ver>` (explicit click only).
+* Default whitelist trimmed (Move, WaitFor, MultiSelect, MultiEdit, DisplayInventory off by default).
+* App launch rules live in the system prompt (Start-menu names are LOCALISED; Notepad/Calculator via
+  System32 exe, Explorer/Settings/Task Manager via hotkeys). `tool_policy.normalize_app_name`,
+  `system_app_executable`, `system_app_shortcut` exist but are not wired into the proxy.
+* Proxy pause handling: in-flight gated calls are watched (IPC probe); on pause `notifications/cancelled`
+  is sent upstream; long key-by-key Type is chunked within the first line with a gate per chunk; MultiEdit
+  is forwarded per field. Known gap: multi-line key-by-key Type cannot be interrupted mid-call.
+
 ## 8. IPC (`ipc.py`)
 
 Transport: `multiprocessing.connection` `AF_PIPE`, address `\\.\pipe\hotkey-agent-<pid>-<rand>`, authkey 32

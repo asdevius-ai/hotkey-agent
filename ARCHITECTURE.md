@@ -67,6 +67,8 @@ hotkey-agent.exe (GUI, PySide6, single instance)
 | `cdp.py` | optional Chromium CDP (127.0.0.1 only, off by default) | implementer (4) |
 | `updater.py` | GitHub latest release check + SHA256 | implementer (5) |
 | `ui/island.py`, `ui/anim.py` | input box + Dynamic-Island window | hard-problems (4) |
+| `ui/theme.py` | shared visual tokens: Claude palette, radii, fonts, motion timings | orchestrator |
+| `ui/style.py` | per-window Qt stylesheet built from theme tokens (never set globally) | implementer (4) |
 | `ui/edge_frame.py`, `ui/tray_icon.py` | screen-edge frame, dynamic tray icon | implementer (4) |
 | `ui/settings_window.py`, `ui/history_window.py`, `ui/onboarding.py`, `ui/macro_confirm.py` | windows | implementer (4) |
 | `app.py` | orchestration, Qt signal bridge, single instance | orchestrator (4) |

@@ -407,7 +407,7 @@ when it changes. If utilization is present -> source "subscription" (percent = m
 `Island(QWidget)` signals: `submitted(str)`, `dismissed()`, `answered(str)`, `resume_clicked()`,
 `cancel_clicked()`, `open_history(int)`, `save_macro()`. Methods: `show_input(history: list[str])`,
 `set_running(step, model, started_monotonic)`, `set_question(text, options, allow_text)`,
-`set_paused(seconds_left, title=None, countdown=True)`, `set_done(short, record_id, offer_macro, full="")` (single click expands the full text, double click
+`set_paused(seconds_left, title=None, countdown=True, total=None)` (ring and text derived from one absolute deadline), `set_done(short, record_id, offer_macro, full="")` (single click expands the full text, double click
 emits `open_history`), `set_expanded(bool)` / `expanded`, `set_error(text, stopped=False)`, `hide_animated()`,
 mascot drawn by `ui/mascot.py` (original procedural spark; optional user files in `app_dir()/mascot`),
 `interactive_rects() -> list[QRect]` (global, for the input-hook ignore list).
@@ -421,7 +421,7 @@ HotkeyManager(on_trigger).register(name, spec) -> (ok, msg); unregister(name);
     reregister_all({name: spec}) -> {name: (ok, msg)}; bindings(); stop()
 # win32/input_hooks.py   (own hook thread + dispatcher thread; callbacks run on the dispatcher thread)
 InputHookThread(on_real_input(kind), ignore_point(x, y) -> bool, ignore_keyboard() -> bool, throttle_s=0.15)
-    .start() -> bool; .stop(); .active        # app re-arms (stop+start) at every task start
+    .start() -> bool; .stop(); .active; .rearm(); .start_watchdog()  # re-armed at task start + watchdog every 20 s or when hooks miss input
 # win32/monitors.py   (physical pixels)
 MonitorInfo(handle, rect, work_rect, dpi, scale, primary); foreground_window(); monitor_for_window(hwnd);
 monitor_for_point(x, y); all_monitors(); top_center_position(mon, w_px, h_px, margin_px=12)

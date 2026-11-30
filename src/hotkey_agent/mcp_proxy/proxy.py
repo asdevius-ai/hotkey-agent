@@ -24,9 +24,30 @@ is left of `CALL_BUDGET - MIN_FORWARD_TIMEOUT`, and the call is forwarded only w
 
 Cancellation: `notifications/cancelled` from claude marks the call; a call still waiting in gate /
 confirm / ask wakes up at once and is never forwarded, and no response is sent for it (MCP spec).
-A call ALREADY FORWARDED is not interrupted by a later pause or cancellation (the cancellation is passed
-on to windows-mcp, which may ignore it): the action is already happening on the desktop. This is
-inherent; the island tells the user that the agent is paused, and the next call is gated.
+
+Pause DURING a forwarded call (the user touches the mouse while the agent acts):
+* Watch: while a gated call is in flight upstream, the proxy probes the app every `WATCH_POLL_S` with an
+  IPC `gate` that may wait only `PROBE_TIMEOUT` (RUNNING answers at once; PAUSED blocks, so no answer in
+  time = paused; a deny = cancelled / killed). Then it sends `notifications/cancelled` for that request
+  upstream (best effort) and waits at most `CANCEL_GRACE_S` for the answer; without one the call ends
+  with "interrupted, result unknown, Snapshot first". Verified in windows-mcp 0.9.0 (desktop/service.py,
+  tools/control_notifications.py): with `--no-control` its per-key checkpoints are no-ops and a sync tool
+  keeps running in its worker thread after a cancellation, so the cancel only stops work that has not
+  started; that is why long typing is also split (below).
+* Chunked typing: windows-mcp types text with a line break, tab or brace KEY BY KEY (~0.1 s per
+  character; other text of 20+ characters is pasted in one step). Such a `Type` longer than
+  `TYPE_CHUNK_CHARS` is sent as several `Type` calls with a gate probe before each one; when the user
+  intervened the proxy stops and tells the model how many characters were typed. windows-mcp 0.9.0 Type
+  REQUIRES `loc` or `label` and always clicks there first (caret_position "idle" = where that click puts
+  the caret), so a continuation cannot "type at the caret": every chunk keeps the same loc/label, later
+  chunks use `caret_position="end"`, `clear` only on the first, `press_enter` only on the last. "End"
+  reaches the end of the typed text only when the field was cleared or typing was at its end anyway, and
+  only while the text typed so far has no line break (End stops at the end of the CLICKED line in
+  multi-line fields that windows-mcp does not detect as such, e.g. web text areas). So chunk boundaries
+  are placed only inside the first line and only for `clear=true` or `caret_position="end"`; anything
+  else is forwarded whole and relies on the watch above.
+* `MultiEdit` with several fields is sent one field per call (same order as windows-mcp: `locs`, then
+  `labels`), with a gate probe before each field.
 
 Only `tools` (and `logging`) capabilities are exposed; other MCP features of the upstream are not proxied
 (nothing else goes through the gate). Upstream crash: pending calls get isError, the upstream is
@@ -47,6 +68,7 @@ import sys
 import threading
 import time
 import tomllib
+import unicodedata
 import uuid
 from types import SimpleNamespace
 from typing import Any, BinaryIO
@@ -94,6 +116,14 @@ CDP_TOOL_NAMES = frozenset(tool_policy.CDP_TOOLS)
 CDP_SELECTOR_MAX = 1000      # characters of a CSS selector
 CDP_TEXT_MAX = 20000         # characters BrowserType may insert in one call
 CDP_TABS_MAX = 50            # tabs listed by BrowserTabs
+# Pause during a forwarded call (module docstring).
+TYPE_CHUNK_CHARS = 40        # Type text typed key by key is sent in chunks of at most this many characters
+UPSTREAM_KEYED_CHARS = ("\n", "\t", "{", "}")  # windows-mcp 0.9.0 types text with these key by key
+PROBE_TIMEOUT = 0.8          # a gate probe not answered within this = the app is paused
+WATCH_DELAY_S = 0.3          # short calls finish before the first probe
+WATCH_POLL_S = 0.25          # probe period while a gated call is in flight upstream
+CANCEL_GRACE_S = 5.0         # after an upstream cancel: wait this long for its answer, then give up
+ENV_TEST_CANCEL_GRACE = "HK_TEST_CANCEL_GRACE"  # seconds, honoured only with HK_TEST_MODE=1
 
 _VERSION_RE = re.compile(r"\d+(\.\d+){1,3}")
 _FORWARD_NOTIFICATIONS = frozenset({
@@ -126,6 +156,27 @@ _FALLBACK: dict[str, str] = {
     "proxy.ask.question": "Коротке запитання українською",
     "proxy.ask.options": "Варіанти відповіді (кнопки), можна не вказувати",
     "proxy.ask.allow_text": "Чи можна відповісти власним текстом",
+    "proxy.why.paused": "користувач втрутився (пауза)",
+    "proxy.why.stopped": "завдання зупинено",
+    "proxy.why.ipc": "немає зв'язку з програмою Hotkey Agent",
+    "proxy.why.timeout": "час на дію вичерпано",
+    "proxy.why.error": "помилка Windows-MCP",
+    "proxy.interrupted": (
+        "Дію перервано: {why} під час її виконання. Невідомо, чи її завершено. Після відновлення зроби "
+        "Snapshot і перевір стан, перш ніж продовжувати."
+    ),
+    "proxy.type.partial": (
+        "Введення перервано: {why}. Надруковано {typed} з {total} символів, решту НЕ надруковано "
+        "(вона починається з: «{rest}»). Після відновлення зроби Snapshot, перевір поле і допиши лише решту."
+    ),
+    "proxy.type.partial_unknown": (
+        "Ще {count} символів друкувалися в момент зупинки: невідомо, чи їх надруковано повністю."
+    ),
+    "proxy.multiedit.partial": (
+        "Заповнення перервано: {why}. Заповнено полів: {done} з {total}, решту полів НЕ заповнено. "
+        "Після відновлення зроби Snapshot і перевір форму."
+    ),
+    "proxy.multiedit.partial_unknown": "Поле №{n} заповнювалося в момент зупинки: невідомо, чи його заповнено.",
 }
 
 
@@ -281,6 +332,14 @@ def text_result(text: str, is_error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
+def text_of_result(result: dict) -> str:
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(str(b.get("text") or "") for b in content
+                     if isinstance(b, dict) and b.get("type") == "text")
+
+
 def sanitize_args(tool: str, args: dict, vision: bool) -> dict:
     out = {k: v for k, v in args.items() if k not in tool_policy.STRIP_ARGS.get(tool, ())}
     if tool == "Snapshot" and not vision:
@@ -313,6 +372,134 @@ def cdp_args_valid(tool: str, args: dict) -> bool:
 
 def is_clipboard_read(tool: str, args: dict) -> bool:
     return tool == "Clipboard" and str(args.get("mode") or "get").strip().lower() != "set"
+
+
+# ---- chunked Type / MultiEdit (module docstring: "Pause DURING a forwarded call") --------------------
+
+
+def bool_arg(value: Any) -> bool | None:
+    """windows-mcp 0.9.0 `as_bool`: a bool or the literals "true" / "false"; None for anything else."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().casefold()
+        if v in ("true", "false"):
+            return v == "true"
+    return None
+
+
+def _cut_points(text: str, limit: int, size: int) -> list[int]:
+    """Boundaries in (0, limit) so that every piece of text[:limit] has at most `size` characters;
+    a boundary prefers to follow a space and never separates a combining mark from its base."""
+    cuts: list[int] = []
+    pos = 0
+    while limit - pos > size:
+        cut = pos + size
+        space = text.rfind(" ", pos + size // 2, cut)
+        if space >= 0:
+            cut = space + 1
+        while cut > pos + 1 and unicodedata.combining(text[cut]):
+            cut -= 1
+        cuts.append(cut)
+        pos = cut
+    return cuts
+
+
+def plan_type_chunks(args: dict, size: int = TYPE_CHUNK_CHARS) -> list[dict] | None:
+    """Split a Type call into consecutive Type calls, or None to forward it whole (see the docstring)."""
+    text = args.get("text")
+    if not isinstance(text, str) or len(text) <= size:
+        return None
+    if not any(c in text for c in UPSTREAM_KEYED_CHARS):
+        return None  # windows-mcp pastes it in one step
+    if args.get("loc") is None and args.get("label") is None:
+        return None  # windows-mcp rejects it anyway
+    clear = bool_arg(args.get("clear", False))
+    enter = bool_arg(args.get("press_enter", False))
+    if clear is None or enter is None:
+        return None  # let windows-mcp report the bad value before anything is typed
+    if not clear and args.get("caret_position", "idle") != "end":
+        return None  # a continuation could not find the end of the inserted text
+    breaks = [i for i in (text.find("\n"), text.find("\r")) if i >= 0]
+    cuts = _cut_points(text, min(breaks) if breaks else len(text), size)
+    if not cuts:
+        return None
+    pieces = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)], strict=True)]
+    chunks: list[dict] = []
+    for i, piece in enumerate(pieces):
+        chunk = dict(args)
+        chunk["text"] = piece
+        if i > 0:
+            chunk["clear"] = False
+            chunk["caret_position"] = "end"
+        if i < len(pieces) - 1:
+            chunk["press_enter"] = False
+        chunks.append(chunk)
+    return chunks
+
+
+def _list_arg(value: Any) -> list | None:
+    """windows-mcp `_as_loc`: a list or its JSON text. None when missing; raises ValueError when bad."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, list):
+        raise ValueError("not a list")
+    return value
+
+
+def plan_multiedit(args: dict) -> list[dict] | None:
+    """One MultiEdit call per field (locs first, then labels, as windows-mcp does), or None to forward
+    the call whole (a single field, or arguments windows-mcp would reject before typing anything)."""
+    try:
+        locs = _list_arg(args.get("locs")) or []
+        labels = _list_arg(args.get("labels")) or []
+    except ValueError:
+        return None
+    fields: list[dict] = []
+    for item in locs:
+        if not (isinstance(item, list) and len(item) == 3 and isinstance(item[2], str)):
+            return None
+        fields.append({"locs": [item]})
+    for item in labels:
+        if not (isinstance(item, list) and len(item) == 2 and isinstance(item[1], str)):
+            return None
+        fields.append({"labels": [item]})
+    if len(fields) < 2:
+        return None
+    rest = {k: v for k, v in args.items() if k not in ("locs", "labels")}
+    return [{**rest, **f} for f in fields]
+
+
+def plan_chunks(tool: str, args: dict) -> list[dict] | None:
+    if tool == "Type":
+        return plan_type_chunks(args)
+    if tool == "MultiEdit":
+        return plan_multiedit(args)
+    return None
+
+
+def why_text(reason: str) -> str:
+    if reason == "paused":
+        return tr("proxy.why.paused")
+    if reason in ("ipc", "timeout", "error"):
+        return tr(f"proxy.why.{reason}")
+    return tr("proxy.why.stopped")
+
+
+def partial_text(tool: str, chunks: list[dict], done: int, reason: str, unknown: bool) -> str:
+    """Tool result after chunk `done` (0-based) could not run / finish: what was done, what was not."""
+    why = why_text(reason)
+    if tool == "MultiEdit":
+        msg = tr("proxy.multiedit.partial", why=why, done=done, total=len(chunks))
+        return msg + (" " + tr("proxy.multiedit.partial_unknown", n=done + 1) if unknown else "")
+    full = "".join(str(c.get("text") or "") for c in chunks)
+    typed = sum(len(str(c.get("text") or "")) for c in chunks[:done])
+    msg = tr("proxy.type.partial", why=why, typed=typed, total=len(full), rest=_one_line(full[typed:], 60))
+    if unknown:
+        msg += " " + tr("proxy.type.partial_unknown", count=len(str(chunks[done].get("text") or "")))
+    return msg
 
 
 # ---- config / upstream command ---------------------------------------------------------------------
@@ -845,9 +1032,13 @@ class Proxy:
             if left < MIN_FORWARD_TIMEOUT:
                 return self._deny(name, "timeout", "budget")  # never forward after claude gave up
 
-            fwd_params = dict(params)
-            fwd_params["arguments"] = fwd_args
-            result, ok = self._forward_call(name, fwd_params, left, call)
+            chunks = plan_chunks(name, fwd_args) if gated else None
+            if chunks:
+                result, ok = self._forward_chunks(name, params, chunks, end, call, call_id)
+            else:
+                fwd_params = dict(params)
+                fwd_params["arguments"] = fwd_args
+                result, ok, _why = self._forward_call(name, fwd_params, left, call, call_id if gated else None)
         finally:
             if locked:
                 self._desktop_lock.release()
@@ -931,25 +1122,138 @@ class Proxy:
             key = "cdp.result.type_ok" if ok else "cdp.result.type_failed"
         return text_result(t(key, selector=shown), not ok), ok
 
-    def _forward_call(self, name: str, params: dict, timeout: float, call: _Call) -> tuple[dict, bool]:
+    # ---- pause during a forwarded call ------------------------------------------------------------
+
+    def _cancel_grace(self) -> float:
+        if self.test_mode:
+            with contextlib.suppress(TypeError, ValueError):
+                return max(0.0, float(self.env.get(ENV_TEST_CANCEL_GRACE, "")))
+        return CANCEL_GRACE_S
+
+    def _probe(self, call_id: str, tool: str, call: _Call, cancel: threading.Event | None = None) -> str:
+        """Non-blocking gate: '' while the task runs; 'paused' when the app's gate does not answer within
+        PROBE_TIMEOUT (it blocks while paused); otherwise the deny reason (cancelled, killed, ipc...)."""
+        if call.cancelled.is_set():
+            return "client_cancelled"
+        try:
+            reply = ipc_request(self.ipc_address, self.ipc_key,
+                                {"op": "gate", "call_id": call_id, "tool": tool, "args": {}},
+                                PROBE_TIMEOUT, cancel=cancel)
+        except IpcCancelled:
+            return "client_cancelled" if call.cancelled.is_set() else ""
+        except IpcTimeout:
+            return "paused"
+        except IpcError as e:
+            log.warning("IPC gate probe failed: %s", e)
+            return "ipc"
+        if reply.get("allow") is True:
+            return "client_cancelled" if call.cancelled.is_set() else ""
+        reason = reply.get("reason")
+        return reason if isinstance(reason, str) and reason else "denied"
+
+    def _watch(self, call_id: str, tool: str, call: _Call, done: threading.Event) -> str:
+        """Probe the app while `done` is not set; the first reason to stop, or '' when the call ended."""
+        if done.wait(WATCH_DELAY_S):
+            return ""
+        while True:
+            reason = self._probe(call_id, tool, call, cancel=done)
+            if done.is_set():
+                return ""
+            if reason:
+                return reason
+            if done.wait(WATCH_POLL_S):
+                return ""
+
+    def _cancel_upstream(self, up: Upstream, call: _Call, reason: str) -> None:
+        """Best effort: MCP `notifications/cancelled` for this call's in-flight upstream request."""
+        with self._map_lock:
+            uid = call.upstream_id
+        if uid is None or not up.alive:
+            return
+        log.info("tools/call interrupted (%s); cancelling it upstream", reason)
+        with contextlib.suppress(UpstreamError):
+            up.notify("notifications/cancelled", {"requestId": uid, "reason": f"hotkey-agent: {reason}"})
+
+    def _forward_chunks(self, name: str, params: dict, chunks: list[dict], end: float, call: _Call,
+                        call_id: str) -> tuple[dict, bool]:
+        """Forward a split Type / MultiEdit one chunk at a time with a gate probe before every chunk after
+        the first (the first already passed the real gate). Stops at the first problem and says what was
+        done. Runs under the desktop lock."""
+        texts: list[str] = []
+        for i, chunk in enumerate(chunks):
+            reason = self._probe(call_id, name, call, cancel=call.cancelled) if i > 0 else ""
+            if not reason and call.cancelled.is_set():
+                reason = "client_cancelled"
+            left = end - time.monotonic()
+            if not reason and left < MIN_FORWARD_TIMEOUT:
+                reason = "timeout"
+            if reason:
+                log.info("tools/call %s stopped before part %d/%d (%s)", name, i + 1, len(chunks), reason)
+                return text_result(partial_text(name, chunks, i, reason, False), True), False
+            fwd_params = dict(params)
+            fwd_params["arguments"] = chunk
+            result, ok, why = self._forward_call(name, fwd_params, left, call, call_id)
+            if why:
+                log.info("tools/call %s interrupted in part %d/%d (%s)", name, i + 1, len(chunks), why)
+                return text_result(partial_text(name, chunks, i, why, True), True), False
+            if not ok:
+                if i == 0:
+                    return result, False
+                msg = partial_text(name, chunks, i, "error", False) + "\n" + text_of_result(result)
+                return text_result(msg, True), False
+            texts.append(text_of_result(result))
+        return text_result("\n".join(x for x in texts if x)), True
+
+    def _forward_call(self, name: str, params: dict, timeout: float, call: _Call,
+                      watch_id: str | None = None) -> tuple[dict, bool, str]:
+        """Forward one tools/call. With `watch_id` (gated calls) the app is probed while it runs and the
+        request is cancelled upstream when the user intervenes. Returns (result, ok, interrupted_reason)."""
         try:
             up = self.ensure_upstream()
         except UpstreamError as e:
             log.error("upstream unavailable for %s: %s", name, e)
-            return text_result(t("error.windows_mcp_failed"), True), False
+            return text_result(t("error.windows_mcp_failed"), True), False, ""
 
         def remember(uid: int) -> None:
             with self._map_lock:
                 call.upstream_id = uid
 
-        try:
-            resp = up.request("tools/call", params, timeout, on_id=remember)
-        except UpstreamError as e:
-            log.error("tools/call %s failed upstream: %s", name, e)
-            return text_result(tr("proxy.upstream_crashed"), True), False
-        finally:
-            with self._map_lock:
-                call.upstream_id = None
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def work() -> None:
+            try:
+                box["resp"] = up.request("tools/call", params, timeout, on_id=remember)
+            except UpstreamError as e:
+                box["error"] = e
+            finally:
+                with self._map_lock:
+                    call.upstream_id = None
+                done.set()
+
+        why = ""
+        if watch_id is None:
+            work()
+        else:
+            threading.Thread(target=work, name="tool-forward", daemon=True).start()
+            why = self._watch(watch_id, name, call, done)
+            if why:
+                if why != "client_cancelled":  # claude's own cancellation was already passed on
+                    self._cancel_upstream(up, call, why)
+                done.wait(self._cancel_grace())
+                if not done.is_set():
+                    log.info("tools/call %s: no answer after the upstream cancel; giving up", name)
+                    return text_result(tr("proxy.interrupted", why=why_text(why)), True), False, why
+        if "error" in box:
+            log.error("tools/call %s failed upstream: %s", name, box["error"])
+            return text_result(tr("proxy.upstream_crashed"), True), False, why
+        result, ok = self._upstream_result(box["resp"])
+        if why and not ok:
+            return text_result(tr("proxy.interrupted", why=why_text(why)), True), False, why
+        return result, ok, ""  # finished despite the intervention: its real result
+
+    @staticmethod
+    def _upstream_result(resp: dict) -> tuple[dict, bool]:
         if "error" in resp:
             err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
             message = str(err.get("message") or "")[:500]

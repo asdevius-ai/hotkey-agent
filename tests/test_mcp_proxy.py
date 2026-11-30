@@ -607,9 +607,9 @@ def test_forward_gets_remaining_budget_not_a_floor(app: App, inproc, monkeypatch
     seen: list[float] = []
     orig = proxy._forward_call
 
-    def spy(name, params, timeout, call):
+    def spy(name, params, timeout, call, *rest):
         seen.append(timeout)
-        return orig(name, params, timeout, call)
+        return orig(name, params, timeout, call, *rest)
 
     monkeypatch.setattr(proxy, "_forward_call", spy)
     assert echo(proxy._tools_call("r1", call_params("Click", {})))["tool"] == "Click"
@@ -1012,3 +1012,186 @@ def test_privileged_browser_target_refused(cdp_app: App, spawn, fake_cdp) -> Non
         assert rpc.call("BrowserClick", {"target_id": tid, "css_selector": "#ok"})["isError"] is True
         assert rpc.call("BrowserType", {"target_id": tid, "css_selector": "#q", "text": "x"})["isError"] is True
     assert fake_cdp.received == []
+
+
+# ---- pause during a forwarded call: chunked Type / MultiEdit, upstream cancel ----------------------------
+
+
+def test_plan_type_chunks_continuation_semantics() -> None:
+    text = "{" + "слово " * 20 + "}"                            # keyed by windows-mcp (braces), 122 chars
+    chunks = px.plan_type_chunks({"text": text, "loc": [5, 6], "clear": True, "press_enter": True})
+    assert chunks and len(chunks) >= 3
+    assert "".join(c["text"] for c in chunks) == text
+    assert all(len(c["text"]) <= px.TYPE_CHUNK_CHARS for c in chunks)
+    assert all(c["loc"] == [5, 6] for c in chunks)              # windows-mcp 0.9.0 requires loc / label
+    assert chunks[0]["clear"] is True and "caret_position" not in chunks[0]
+    assert all(c["clear"] is False and c["caret_position"] == "end" for c in chunks[1:])
+    assert [c["press_enter"] for c in chunks] == [False] * (len(chunks) - 1) + [True]
+    assert all(c["text"].endswith(" ") for c in chunks[:-1])    # split after a space
+    label = px.plan_type_chunks({"text": text, "label": 7, "caret_position": "end", "press_enter": "false"})
+    assert label and all(c["label"] == 7 and "loc" not in c for c in label)
+    assert label[0]["caret_position"] == "end" and label[-1]["press_enter"] == "false"
+
+
+def test_plan_type_chunks_only_when_the_continuation_is_safe() -> None:
+    keyed = "a\tb" * 30
+    assert px.plan_type_chunks({"text": "x" * 200, "loc": [1, 1], "clear": True}) is None   # pasted at once
+    assert px.plan_type_chunks({"text": keyed, "loc": [1, 1]}) is None            # caret "idle", no clear
+    assert px.plan_type_chunks({"text": keyed, "loc": [1, 1], "caret_position": "start"}) is None
+    assert px.plan_type_chunks({"text": keyed, "clear": True}) is None             # no loc / label
+    assert px.plan_type_chunks({"text": keyed, "loc": [1, 1], "clear": "yes"}) is None  # upstream rejects
+    assert px.plan_type_chunks({"text": "{short}", "loc": [1, 1], "clear": True}) is None
+    # boundaries only inside the first line: "End" after a line break could land on the clicked line
+    text = "Добрий день, " * 8 + "\n" + "рядок\n" * 30
+    chunks = px.plan_type_chunks({"text": text, "loc": [1, 1], "clear": "true"})
+    assert chunks and "".join(c["text"] for c in chunks) == text
+    assert all("\n" not in c["text"] for c in chunks[:-1]) and chunks[-1]["text"].count("\n") == 31
+    assert px.plan_type_chunks({"text": "Привіт\n" + "x" * 100, "loc": [1, 1], "clear": True}) is None
+    # a combining mark stays with its letter
+    text = "{" + "й" * 38 + "й" + "z" * 30
+    chunks = px.plan_type_chunks({"text": text, "loc": [1, 1], "clear": True})
+    assert chunks and all(not px.unicodedata.combining(c["text"][0]) for c in chunks)
+
+
+def test_plan_multiedit_one_field_per_call() -> None:
+    plan = px.plan_multiedit({"locs": [[1, 2, "a"], [3, 4, "b"]], "labels": [[7, "c"]]})
+    assert plan == [{"locs": [[1, 2, "a"]]}, {"locs": [[3, 4, "b"]]}, {"labels": [[7, "c"]]}]
+    assert px.plan_multiedit({"locs": json.dumps([[1, 2, "a"], [3, 4, "b"]])}) == [
+        {"locs": [[1, 2, "a"]]}, {"locs": [[3, 4, "b"]]}]
+    assert px.plan_multiedit({"locs": [[1, 2, "a"]]}) is None                       # one field
+    assert px.plan_multiedit({"locs": [[1, 2, "a"], [3, 4, 5]]}) is None            # upstream rejects first
+    assert px.plan_multiedit({"locs": "not json"}) is None
+
+
+def upstream_msgs(tmp_path: Path) -> list[dict]:
+    path = tmp_path / "upstream.log"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@pytest.fixture
+def no_shell(monkeypatch):
+    monkeypatch.setattr(shell_guard, "target_kind", Detector(None))
+
+
+def _pause_after_first_forward(proxy: px.Proxy, monkeypatch, act) -> list[int]:
+    orig = proxy._forward_call
+    count: list[int] = []
+
+    def fwd(*a, **k):
+        res = orig(*a, **k)
+        count.append(1)
+        if len(count) == 1:
+            act()                       # the user intervenes while the first part is being typed
+        return res
+
+    monkeypatch.setattr(proxy, "_forward_call", fwd)
+    return count
+
+
+def test_chunked_type_is_forwarded_in_parts(app: App, inproc, tmp_path, no_shell) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    text = "{" + "abc " * 30 + "}"
+    res = proxy._tools_call("r1", call_params("Type", {"text": text, "loc": [9, 9], "clear": True,
+                                                        "press_enter": True}))
+    assert res["isError"] is False
+    parts = [c["params"]["arguments"] for c in upstream_calls(tmp_path)]
+    assert len(parts) == 4 and "".join(p["text"] for p in parts) == text
+    assert [p["press_enter"] for p in parts] == [False, False, False, True]
+    assert len(text_of(res).splitlines()) == 4                 # every part's answer
+    assert _wait_until(lambda: len(app.done) == 1)            # one tool_done for the whole call
+    assert app.done[0]["args"]["text"] == text and app.done[0]["ok"] is True
+
+
+def test_chunked_type_stops_when_the_user_intervenes(app: App, inproc, tmp_path, monkeypatch, no_shell) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    count = _pause_after_first_forward(proxy, monkeypatch, app.pause.on_real_input)
+    text = "{" + "abc " * 30 + "}"
+    t0 = time.monotonic()
+    res = proxy._tools_call("r1", call_params("Type", {"text": text, "loc": [9, 9], "clear": True}))
+    assert time.monotonic() - t0 < px.PROBE_TIMEOUT + 3
+    assert res["isError"] is True and len(count) == 1
+    first = upstream_calls(tmp_path)[0]["params"]["arguments"]["text"]
+    msg = text_of(res)
+    assert f"Надруковано {len(first)} з {len(text)} символів" in msg and "пауза" in msg
+    assert len(upstream_calls(tmp_path)) == 1                 # nothing typed after the pause
+    app.pause.resume_now()
+    time.sleep(0.3)
+    assert len(upstream_calls(tmp_path)) == 1                 # and nothing later either
+    assert _wait_until(lambda: len(app.done) == 1) and app.done[0]["ok"] is False
+
+
+def test_chunked_type_stops_on_kill(app: App, inproc, tmp_path, monkeypatch, no_shell) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    _pause_after_first_forward(proxy, monkeypatch, app.ctl.kill)
+    res = proxy._tools_call("r1", call_params("Type", {"text": "{" + "x y " * 30, "label": 3, "clear": True}))
+    assert res["isError"] is True and "завдання зупинено" in text_of(res)
+    assert len(upstream_calls(tmp_path)) == 1
+
+
+def test_multiedit_gates_every_field(app: App, inproc, tmp_path, monkeypatch, no_shell) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc()
+    fields = [[1, 2, "один"], [3, 4, "два"], [5, 6, "три"]]
+    assert proxy._tools_call("r0", call_params("MultiEdit", {"locs": fields}))["isError"] is False
+    assert [c["params"]["arguments"] for c in upstream_calls(tmp_path)] == [{"locs": [f]} for f in fields]
+    _pause_after_first_forward(proxy, monkeypatch, app.pause.on_real_input)
+    res = proxy._tools_call("r1", call_params("MultiEdit", {"locs": fields}))
+    assert res["isError"] is True and "Заповнено полів: 1 з 3" in text_of(res)
+    assert len(upstream_calls(tmp_path)) == 4
+    app.pause.resume_now()
+
+
+def _call_in_thread(proxy: px.Proxy, name: str) -> tuple[threading.Thread, dict]:
+    box: dict = {}
+
+    def run() -> None:
+        box["res"] = proxy._tools_call("r1", call_params(name, {}))
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    return th, box
+
+
+def test_pause_cancels_the_call_in_flight_upstream(app: App, inproc, tmp_path) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc(FAKE_WMCP_SLOW_TOOL="Click", FAKE_WMCP_SLOW_S="20")
+    th, box = _call_in_thread(proxy, "Click")
+    assert _wait_until(lambda: len(upstream_calls(tmp_path)) == 1)
+    time.sleep(0.5)                                            # in flight, watched
+    t0 = time.monotonic()
+    app.pause.on_real_input()
+    th.join(10)
+    assert not th.is_alive() and time.monotonic() - t0 < 4
+    res = box["res"]
+    assert res["isError"] is True and "перервано" in text_of(res) and "Snapshot" in text_of(res)
+    uid = upstream_calls(tmp_path)[0]["id"]
+    cancels = [m for m in upstream_msgs(tmp_path) if m.get("method") == "notifications/cancelled"]
+    assert [c["params"]["requestId"] for c in cancels] == [uid]
+    app.pause.resume_now()
+    assert echo(proxy._tools_call("r2", call_params("Snapshot", {})))["tool"] == "Snapshot"
+
+
+def test_unanswered_upstream_cancel_gives_up_after_grace(app: App, inproc, tmp_path) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc(FAKE_WMCP_SLOW_TOOL="Click", FAKE_WMCP_SLOW_S="60", FAKE_WMCP_CANCEL="ignore",
+                   HK_TEST_CANCEL_GRACE="0.5")
+    th, box = _call_in_thread(proxy, "Click")
+    assert _wait_until(lambda: len(upstream_calls(tmp_path)) == 1)
+    app.ctl.kill()                                             # kill-switch: denied at once, no pause wait
+    th.join(10)
+    assert not th.is_alive()
+    assert box["res"]["isError"] is True and "завдання зупинено" in text_of(box["res"])
+    assert any(m.get("method") == "notifications/cancelled" for m in upstream_msgs(tmp_path))
+    assert not proxy._desktop_lock.locked()                    # the next input call is not blocked
+
+
+def test_slow_call_without_intervention_is_not_cancelled(app: App, inproc, tmp_path) -> None:
+    app.ctl.begin_task("t1")
+    proxy = inproc(FAKE_WMCP_SLOW_TOOL="Click", FAKE_WMCP_SLOW_S="1.2")
+    assert echo(proxy._tools_call("r1", call_params("Click", {})))["tool"] == "Click"
+    assert not [m for m in upstream_msgs(tmp_path) if m.get("method") == "notifications/cancelled"]

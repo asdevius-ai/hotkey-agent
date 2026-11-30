@@ -734,10 +734,13 @@ def test_shell_detector_failure_fails_closed(app: App, inproc, tmp_path, monkeyp
 def test_multiedit_into_run_dialog_needs_confirm(app: App, inproc, tmp_path, monkeypatch) -> None:
     det = Detector("Run")
     monkeypatch.setattr(shell_guard, "target_kind", det)
+    cfg = Config()
+    cfg.tools.whitelist = [*cfg.tools.whitelist, "MultiEdit"]  # not in the default set any more
+    app.ctl.set_config(cfg)
     app.ctl.begin_task("t1")
     app.confirm_answer = False
     proxy = inproc()
-    res = proxy._tools_call("r1", call_params("MultiEdit", {"locs": [[1, 2, "a"], [3, 4, "cmd /c x\n"]]}))
+    res = proxy._tools_call("r1", call_params("MultiEdit",{"locs": [[1, 2, "a"], [3, 4, "cmd /c x\n"]]}))
     assert res["isError"] is True and det.points == [(3, 4)]
     assert "cmd /c x" in app.confirms[-1].summary
     echo(proxy._tools_call("r2", call_params("MultiEdit", {"locs": [[1, 2, "no newline"]]})))

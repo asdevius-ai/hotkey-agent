@@ -84,9 +84,11 @@ class CdpCfg:
 
 @dataclass
 class SessionCfg:
-    idle_rotate_minutes: int = 10
+    idle_rotate_minutes: int = 0          # 0 = never rotate an idle process (a warm process answers fastest)
     max_turns_per_process: int = 30
     restart_backoff_max_s: int = 30
+    max_context_tokens: int = 150_000     # rotate once the process context grew past this; 0 = never
+    warmup: bool = True                   # one hidden warm-up turn after every (re)start
 
 
 @dataclass
@@ -132,7 +134,8 @@ _RANGES: dict[tuple[str, str], tuple[float | None, float | None]] = {
     ("island", "max_height"): (80, 600),
     ("context", "max_chars"): (100, 100000),
     ("cdp", "port"): (1024, 65535),
-    ("session", "idle_rotate_minutes"): (1, 1440),
+    ("session", "idle_rotate_minutes"): (0, 1440),
+    ("session", "max_context_tokens"): (0, 10_000_000),
     ("session", "max_turns_per_process"): (1, 10000),
     ("session", "restart_backoff_max_s"): (1, 600),
     ("usage", "budget_usd_5h"): (0, None),

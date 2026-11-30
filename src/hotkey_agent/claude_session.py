@@ -14,6 +14,16 @@ descendants (taken at start, at each task begin and every ``INFRA_REFRESH_S``) f
 
 The child environment never carries ``ANTHROPIC_*`` / ``CLAUDE_CODE_USE_*`` or test overrides; claude's
 stderr is logged (DEBUG) only with tool-call logging on, otherwise only counted.
+
+Speed: a fresh process spends seconds connecting its MCP server (proxy -> windows-mcp) and has no prompt
+cache. With ``session.warmup`` every process started without a user task waiting (app start, crash/cancel
+restart, rotation) gets ONE hidden warm-up turn (:data:`WARMUP_PROMPT`). It never reaches the sink (no
+TaskStarted/TaskFinished, so no history, no task count); its cost is absorbed into the cumulative-cost
+baseline and only counted in :attr:`SessionManager.warmup_cost_usd`. A task submitted while the warm-up runs
+is accepted at once (TaskStarted is posted) and its prompt is sent right after the warm-up result.
+Rotation (after ``max_turns_per_process`` tasks or when the estimated context passed
+``max_context_tokens``) starts the new process as a standby, warms it and swaps only when it is warm and idle.
+Idle rotation is off by default (``idle_rotate_minutes = 0``).
 """
 
 from __future__ import annotations
@@ -84,6 +94,9 @@ CRASH_LIMIT = 5  # more exits than this within CRASH_WINDOW_S -> stop restarting
 STDERR_MAX_LINES = 500
 STDERR_LINE_MAX = 200
 _NAME_MAX = 60
+# Hidden first turn of a fresh process: connects the MCP server and primes the prompt cache.
+WARMUP_PROMPT = "Готовий? Це службова перевірка зв'язку: не викликай жодних інструментів, відповідай лише «ок»."
+STANDBY_TIMEOUT_S = 240.0  # a rotation standby still warming after this long is dropped (MCP_TIMEOUT is 180 s)
 
 
 class Busy(RuntimeError):
@@ -389,8 +402,14 @@ class ClaudeProcess:
         self.tasks = 0  # tasks submitted to this process
         self.cost_baseline = 0.0  # last cumulative total_cost_usd seen
         self.last_used = time.monotonic()
+        self.created = time.monotonic()
         self.expected_exit = False
         self.init_seen = False
+        self.warming = False  # the hidden warm-up turn is in flight
+        self.warm = False  # the warm-up turn has finished
+        # Estimated context size: sum of per-turn input_tokens + cache_creation_input_tokens (new tokens written
+        # to the conversation; cache reads are re-reads of what is already there).
+        self.context_tokens = 0
 
     def start(self) -> None:
         self.popen = _popen(self._argv, self._env, self._cwd)
@@ -553,6 +572,7 @@ class _Task:
     tool_calls: list[dict] = field(default_factory=list)
     pending: dict[str, int] = field(default_factory=dict)  # tool_use_id -> index in tool_calls
     cancelled: bool = False
+    deferred: str | None = None  # prompt waiting for the process's warm-up turn to finish
 
 
 _STOP = object()
@@ -564,6 +584,7 @@ class SessionManager:
     SHUTDOWN_GRACE_S = 3.0
     MAINTENANCE_INTERVAL_S = 30.0
     BACKOFF_BASE_S = 1.0
+    IDLE_UNIT_S = 60.0  # seconds per ``idle_rotate_minutes`` unit (tests shrink it)
 
     def __init__(self, cfg: Config, sink: Callable[[TaskEvent], None],
                  ipc_address: str, ipc_authkey_hex: str) -> None:
@@ -573,7 +594,10 @@ class SessionManager:
         self._ipc_key = ipc_authkey_hex
         self._lock = threading.Lock()
         self._procs: dict[str, ClaudeProcess] = {}
+        self._standby: dict[str, ClaudeProcess] = {}  # rotation replacements still warming up
         self._task: _Task | None = None
+        self.warmups = 0  # finished warm-up turns (diagnostics / bench)
+        self.warmup_cost_usd = 0.0  # their cost; never reported as a task
         self._exits: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
         self._failures: dict[str, int] = collections.defaultdict(int)  # consecutive crashes (backoff)
         self._timers: dict[str, threading.Timer] = {}
@@ -605,7 +629,7 @@ class SessionManager:
             self._ensure_files_locked()
             self._maintainer = threading.Thread(target=self._maintain, name="session-maint", daemon=True)
             self._maintainer.start()
-            self._spawn_locked(self.default_model)
+            self._spawn_locked(self.default_model, warm=True)
 
     def submit(self, task_id: str, prompt: str, model: str) -> None:
         """Send ``prompt`` (already composed by the app) to the ``model`` process. Raises :class:`Busy`."""
@@ -625,16 +649,15 @@ class SessionManager:
             if proc is None:
                 self._post(TaskFinished(task_id, "error", err, err, model, 0, Usage(), None, []))
                 return
-            self._task = _Task(task_id, model, proc, time.monotonic())
+            task = _Task(task_id, model, proc, time.monotonic())
+            self._task = task
             proc.tasks += 1
             proc.last_used = time.monotonic()
             self._post(TaskStep(task_id, t("step.thinking")))
-        proc.refresh_infra()  # task begin: the MCP proxy / windows-mcp tree is up by now
-        try:
-            proc.send(prompt)
-        except (OSError, ValueError):
-            log.warning("claude[%s] stdin write failed; treating as a crash", model)
-            proc.kill()  # the reader then reports the exit -> task error + restart
+            if proc.warming:  # sent right after the warm-up result (see _on_warmup_result_locked)
+                task.deferred = prompt
+                return
+        self._send_prompt(proc, prompt)
 
     def cancel(self, task_id: str, reason: str = "killed") -> None:
         """Kill the task's claude process and its infrastructure descendants (procutil.kill_infra_tree),
@@ -667,8 +690,9 @@ class SessionManager:
             self._closed = True
             timers = list(self._timers.values())
             self._timers.clear()
-            procs = list(self._procs.values())
+            procs = list(self._procs.values()) + list(self._standby.values())
             self._procs.clear()
+            self._standby.clear()
             task = self._task
             if task is not None and not task.cancelled:
                 self._task = None
@@ -700,6 +724,12 @@ class SessionManager:
             proc = self._procs.get(model)
             return proc.pid if proc is not None else None
 
+    def is_warm(self, model: str) -> bool:
+        """True when the live process for ``model`` has finished its warm-up turn (diagnostics / bench)."""
+        with self._lock:
+            proc = self._procs.get(model)
+            return proc is not None and proc.warm and not proc.warming
+
     # ------------------------------------------------------------------ internals
 
     def _post(self, ev: TaskEvent) -> None:
@@ -723,7 +753,25 @@ class SessionManager:
         self._prompt_path = write_system_prompt_file()
         self._files_ready = True
 
-    def _create_locked(self, model: str) -> tuple[ClaudeProcess | None, str]:
+    def _send_prompt(self, proc: ClaudeProcess, prompt: str) -> None:
+        """Write a task prompt (never under the session lock: a long prompt may fill the pipe)."""
+        proc.refresh_infra()  # task begin: the MCP proxy / windows-mcp tree is up by now
+        try:
+            proc.send(prompt)
+        except (OSError, ValueError):
+            log.warning("claude[%s] stdin write failed; treating as a crash", proc.model)
+            proc.kill()  # the reader then reports the exit -> task error + restart
+
+    def _warm_up_locked(self, proc: ClaudeProcess) -> None:
+        """Send the hidden warm-up turn to a just started process (a short line: never blocks the pipe)."""
+        proc.warming = True
+        try:
+            proc.send(WARMUP_PROMPT)
+        except (OSError, ValueError):
+            proc.warming = False  # the reader reports the exit
+            log.info("claude[%s] warm-up not sent: stdin closed", proc.model)
+
+    def _create_locked(self, model: str, warm: bool = False) -> tuple[ClaudeProcess | None, str]:
         assert self._mcp_path is not None and self._prompt_path is not None
         try:
             argv = [*resolve_claude_command(self._cfg),
@@ -738,12 +786,16 @@ class SessionManager:
         except OSError as e:
             log.warning("starting claude[%s] failed: %s", model, type(e).__name__)
             return None, t("error.generic", message=type(e).__name__)
+        if warm and self._cfg.session.warmup:
+            self._warm_up_locked(proc)
         return proc, ""
 
-    def _spawn_locked(self, model: str) -> tuple[ClaudeProcess | None, str]:
-        """Start the process for ``model`` with status events; a failure is terminal (state crashed)."""
+    def _spawn_locked(self, model: str, warm: bool = False) -> tuple[ClaudeProcess | None, str]:
+        """Start the process for ``model`` with status events; a failure is terminal (state crashed).
+
+        ``warm``: no task is waiting for this process, so it gets the hidden warm-up turn."""
         self._post(SessionStatus(model, "starting", ""))
-        proc, err = self._create_locked(model)
+        proc, err = self._create_locked(model, warm=warm)
         if proc is None:
             self._given_up.add(model)
             self._post(SessionStatus(model, "crashed", err))
@@ -763,7 +815,12 @@ class SessionManager:
             self._timers.pop(model, None)
             if self._closed or model in self._procs or model in self._given_up:
                 return
-            self._spawn_locked(model)
+            standby = self._standby.pop(model, None)
+            if standby is not None:  # a rotation replacement is already running: use it
+                self._procs[model] = standby
+                self._post(SessionStatus(model, "ready", ""))
+                return
+            self._spawn_locked(model, warm=True)
 
     def _finished(self, task: _Task, status: TaskStatus, short: str, full: str,
                   usage: Usage | None = None, cost: float | None = None) -> TaskFinished:
@@ -774,20 +831,27 @@ class SessionManager:
         )
 
     def _on_events(self, proc: ClaudeProcess, events: list[Event]) -> None:
+        sends: list[tuple[ClaudeProcess, str]] = []
         with self._lock:
             for ev in events:
-                self._handle_locked(proc, ev)
+                self._handle_locked(proc, ev, sends)
+        for target, prompt in sends:  # deferred prompts: off this reader thread and outside the lock
+            threading.Thread(target=self._send_prompt, args=(target, prompt), name="session-send",
+                             daemon=True).start()
 
-    def _handle_locked(self, proc: ClaudeProcess, ev: Event) -> None:
+    def _handle_locked(self, proc: ClaudeProcess, ev: Event, sends: list[tuple[ClaudeProcess, str]]) -> None:
         task = self._task if self._task is not None and self._task.proc is proc else None
-        if task is not None and task.cancelled:
-            task = None
+        if task is not None and (task.cancelled or proc.warming):
+            task = None  # while warming, every event belongs to the hidden warm-up turn
         if isinstance(ev, SystemInit):
             self._on_init_locked(proc, ev)
         elif isinstance(ev, RateLimit):
             self._post(RateLimitInfo(dict(ev.info)))
         elif isinstance(ev, ResultEvent):
-            self._on_result_locked(proc, task, ev)
+            if proc.warming:
+                self._on_warmup_result_locked(proc, ev, sends)
+            else:
+                self._on_result_locked(proc, task, ev)
         elif task is None:
             return
         elif isinstance(ev, ToolUse):
@@ -824,11 +888,35 @@ class SessionManager:
         if details:
             self._post(SessionStatus(proc.model, "ready", " ".join(details)))
 
+    def _on_warmup_result_locked(self, proc: ClaudeProcess, ev: ResultEvent,
+                                 sends: list[tuple[ClaudeProcess, str]]) -> None:
+        """The hidden warm-up turn finished: absorb its cost, send a waiting task, finish a rotation."""
+        proc.warming = False
+        proc.warm = True
+        if ev.total_cost_usd is not None:
+            self.warmup_cost_usd += max(0.0, ev.total_cost_usd - proc.cost_baseline)
+            proc.cost_baseline = ev.total_cost_usd
+        proc.context_tokens += ev.usage.input_tokens + ev.usage.cache_creation_input_tokens
+        self.warmups += 1
+        self._failures[proc.model] = 0
+        proc.last_used = time.monotonic()
+        if ev.is_error or ev.subtype != "success":
+            log.warning("claude[%s] warm-up turn failed (%s)", proc.model, ev.subtype or "error")
+        else:
+            log.info("claude[%s] pid=%d warm after %.1f s", proc.model, proc.pid, time.monotonic() - proc.created)
+        task = self._task
+        if task is not None and task.proc is proc and task.deferred is not None and not task.cancelled:
+            sends.append((proc, task.deferred))
+            task.deferred = None
+        if self._standby.get(proc.model) is proc:
+            self._try_swap_locked(proc.model)
+
     def _on_result_locked(self, proc: ClaudeProcess, task: _Task | None, ev: ResultEvent) -> None:
         cost: float | None = None
         if ev.total_cost_usd is not None:  # cumulative for the process -> per-task delta
             cost = max(0.0, ev.total_cost_usd - proc.cost_baseline)
             proc.cost_baseline = ev.total_cost_usd
+        proc.context_tokens += ev.usage.input_tokens + ev.usage.cache_creation_input_tokens
         self._failures[proc.model] = 0  # the process works: reset the restart backoff
         proc.last_used = time.monotonic()
         if task is None:
@@ -847,23 +935,62 @@ class SessionManager:
                 else first_sentence(full)
         self._task = None
         self._post(self._finished(task, status, short, full, ev.usage, cost))
-        if proc.tasks >= self._cfg.session.max_turns_per_process:
+        if self._procs.get(proc.model) is not proc:
+            return
+        if proc.model in self._standby:
+            self._try_swap_locked(proc.model)  # a warm replacement waited for this task
+        elif self._needs_rotation(proc):
             self._rotate_locked(proc)
 
+    def _needs_rotation(self, proc: ClaudeProcess) -> bool:
+        """Rotate after max_turns_per_process TASKS or once the estimated context passed max_context_tokens."""
+        s = self._cfg.session
+        return proc.tasks >= s.max_turns_per_process or (
+            s.max_context_tokens > 0 and proc.context_tokens >= s.max_context_tokens)
+
     def _rotate_locked(self, old: ClaudeProcess) -> None:
-        """Replace an idle process: start the new one first, then close the old one in the background."""
-        if self._closed or self._procs.get(old.model) is not old:
+        """Replace an idle process: start (and warm) the new one first, swap, then close the old one."""
+        if self._closed or self._procs.get(old.model) is not old or old.model in self._standby:
             return
         if self._task is not None and self._task.proc is old:
             return
-        new, _err = self._create_locked(old.model)
+        new, _err = self._create_locked(old.model, warm=True)
         if new is None:
             log.warning("claude[%s] rotation skipped: new process did not start", old.model)
             return
+        if new.warming:  # keep serving with the old process until the new one is warm
+            log.info("claude[%s] rotation: warming pid %d (old pid %d)", old.model, new.pid, old.pid)
+            self._standby[old.model] = new
+            return
+        self._swap_locked(old, new)
+
+    def _try_swap_locked(self, model: str) -> None:
+        """Finish a rotation once the standby is warm and the current process has no task."""
+        new = self._standby.get(model)
+        if new is None or new.warming or self._closed:
+            return
+        old = self._procs.get(model)
+        if old is not None and self._task is not None and self._task.proc is old:
+            return  # swapped when that task finishes
+        del self._standby[model]
+        if old is None:
+            self._procs[model] = new
+            return
+        self._swap_locked(old, new)
+
+    def _swap_locked(self, old: ClaudeProcess, new: ClaudeProcess) -> None:
         log.info("claude[%s] rotated pid %d -> %d", old.model, old.pid, new.pid)
         old.expected_exit = True
         self._procs[old.model] = new
         threading.Thread(target=old.close, args=(self.SHUTDOWN_GRACE_S,), name="session-close-old",
+                         daemon=True).start()
+
+    def _drop_standby_locked(self, model: str) -> None:
+        proc = self._standby.pop(model, None)
+        if proc is None:
+            return
+        proc.expected_exit = True
+        threading.Thread(target=proc.close, args=(self.SHUTDOWN_GRACE_S,), name="session-close-standby",
                          daemon=True).start()
 
     def _retire_locked(self, proc: ClaudeProcess) -> None:
@@ -875,6 +1002,11 @@ class SessionManager:
 
     def _on_exit(self, proc: ClaudeProcess, rc: int | None) -> None:
         with self._lock:
+            if not proc.expected_exit and not self._closed and self._standby.get(proc.model) is proc:
+                del self._standby[proc.model]  # a rotation replacement died: the old process keeps serving
+                log.warning("claude[%s] standby pid=%d exited (code %s); rotation postponed", proc.model,
+                            proc.pid, rc)
+                return
             if proc.expected_exit or self._closed or self._procs.get(proc.model) is not proc:
                 return
             model = proc.model
@@ -886,6 +1018,10 @@ class SessionManager:
                 self._task = None
                 msg = t("error.claude_crashed")
                 self._post(self._finished(task, "error", msg, msg))
+            standby = self._standby.pop(model, None)
+            if standby is not None:  # a replacement is already running: no restart needed
+                self._procs[model] = standby
+                return
             now = time.monotonic()
             exits = self._exits[model]
             exits.append(now)
@@ -911,8 +1047,14 @@ class SessionManager:
             with self._lock:
                 if self._closed:
                     return
-                idle_s = self._cfg.session.idle_rotate_minutes * 60
                 now = time.monotonic()
+                for model, standby in list(self._standby.items()):
+                    if standby.warming and now - standby.created > STANDBY_TIMEOUT_S:
+                        log.warning("claude[%s] standby did not warm up; rotation postponed", model)
+                        self._drop_standby_locked(model)
+                if self._cfg.session.idle_rotate_minutes <= 0:
+                    continue  # idle rotation disabled (default): a warm process answers fastest
+                idle_s = self._cfg.session.idle_rotate_minutes * self.IDLE_UNIT_S
                 for proc in list(self._procs.values()):
                     busy = self._task is not None and self._task.proc is proc
                     if busy or proc.tasks == 0 or now - proc.last_used < idle_s:

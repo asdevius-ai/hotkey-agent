@@ -293,7 +293,11 @@ class PillButton(QAbstractButton):
         else:      # secondary: raised fill + 1 px edge (the fill alone is too close to the surface)
             self._bg, self._bg_hover, self._fg, self._fg_hover = RAISED, EDGE, TEXT, TEXT
         self._border_pen = QPen(EDGE, 1.0) if not (primary or link) else None
-        self._bg_pressed = QColor(self._bg_hover).darker(115)
+        if primary and not link:   # lighter (not darker) states keep SURFACE text readable
+            self._bg_hover = anim.lerp_color(ACCENT, ACCENT_SOFT, 0.35)
+            self._bg_pressed = anim.lerp_color(ACCENT, ACCENT_SOFT, 0.15)
+        else:
+            self._bg_pressed = QColor(self._bg_hover).darker(115)
         self._mix_bg, self._mix_bg2, self._mix_fg = QColor(), QColor(), QColor()   # reused per paint
         self._hover = anim.Blend(self, self.update)
         self._press = anim.Blend(self, self.update)
@@ -549,7 +553,22 @@ class Island(QWidget):
             self._anchor = self._compute_anchor(prev)
         self._was_active_in_input = False
         self._go(IslandState.INPUT)
+        self._swap_view_now()   # the edit must exist (and take focus) at once: no keystroke may be lost
         self._activate_for_typing(self._edit, capture_prev=False)
+
+    def _swap_view_now(self) -> None:
+        """Skip the old view's fade-out: show the laid-out view immediately (it fades in from 0)."""
+        lay = self._layout
+        if lay is None or self._shown_view is lay.view:
+            return
+        if self._tw:
+            self._tw["swapped"] = True
+            if self._tw.get("fade"):
+                self._tw["cf_from"] = max(self._tw["cf_from"], 0.5)
+                self._content_opacity = 0.0
+                if self._effect is not None:
+                    self._effect.setOpacity(0.0)
+        self._apply_view(lay)
 
     def set_running(self, step: str, model: str, started_monotonic: float) -> None:
         self._step = step

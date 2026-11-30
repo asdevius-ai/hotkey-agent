@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import math  # noqa: E402
 
 import pytest  # noqa: E402
+from PySide6.QtCore import QAbstractAnimation, QObject  # noqa: E402
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon  # noqa: E402
 
 from hotkey_agent.i18n import t  # noqa: E402
@@ -79,7 +80,7 @@ def test_arc_color_matches_bucket(app, percent, size):
 def test_arc_proportional(app):
     img = render_icon(25, 32).toImage()
     assert _rgb(_ring_pixel(img, 32, 45)) == _rgb(ring_color(25))
-    assert _rgb(_ring_pixel(img, 32, 200)) == _hex(theme.SURFACE_BORDER)
+    assert _rgb(_ring_pixel(img, 32, 200)) != _rgb(ring_color(25))
 
 
 def test_none_is_muted(app):
@@ -172,11 +173,11 @@ def test_tray_tween_reaches_final_value(app, monkeypatch):
     tray.update_usage(_snap(10))
     assert tray.displayed_percent() == 10  # first value is shown immediately
     tray.update_usage(_snap(90))
-    assert tray._tween is not None
+    assert tray._tween.state() == QAbstractAnimation.State.Running
     loop = QEventLoop()
     QTimer.singleShot(400, loop.quit)
     loop.exec()
-    assert tray.displayed_percent() == 90 and tray._tween is None
+    assert tray.displayed_percent() == 90 and tray._tween.state() != QAbstractAnimation.State.Running
 
 
 def test_tray_no_tween_with_reduce_motion(app, monkeypatch):
@@ -185,4 +186,23 @@ def test_tray_no_tween_with_reduce_motion(app, monkeypatch):
     tray = TrayController()
     tray.update_usage(_snap(10))
     tray.update_usage(_snap(90))
-    assert tray._tween is None and tray.displayed_percent() == 90
+    assert tray._tween.state() != QAbstractAnimation.State.Running and tray.displayed_percent() == 90
+
+
+@pytest.mark.parametrize("size", [16, 24, 32])
+def test_track_is_light_on_dark_taskbar(app, size):
+    img = render_icon(5, size).toImage()
+    c = _ring_pixel(img, size, 200)          # far from the 5 % arc: track only
+    assert min(c.red(), c.green(), c.blue()) > 0x20 + 40
+    assert c.alpha() == 255
+
+
+def test_update_usage_reuses_one_animation(app, monkeypatch):
+    import hotkey_agent.ui.tray_icon as m
+    monkeypatch.setattr(m, "_reduce_motion", lambda: False)
+    tray = TrayController()
+    tray.update_usage(_snap(10))
+    n = len(tray.findChildren(QObject))
+    for pct in (20, 30, 40, 50, 60):
+        tray.update_usage(_snap(pct))
+    assert len(tray.findChildren(QObject)) == n

@@ -70,6 +70,16 @@ def isl(make):
     return make()
 
 
+def wait_for(cond, timeout_ms: int = 2000) -> bool:
+    """Poll ``cond`` while processing events (QTest.qWaitFor is not exposed by PySide6)."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        QTest.qWait(10)
+    return bool(cond())
+
+
 def recorder(signal):
     got: list = []
     signal.connect(lambda *a: got.append(a[0] if len(a) == 1 else a))
@@ -357,8 +367,7 @@ def test_done_auto_hide(make):
     w = make(answer_seconds=0.05)
     w.set_done("Готово", 1, False)
     assert w.isVisible()
-    QTest.qWait(200)
-    assert not w.isVisible() and w.state is IslandState.HIDDEN
+    assert wait_for(lambda: not w.isVisible() and w.state is IslandState.HIDDEN, 2000)
 
 
 def test_done_hover_holds_then_hides(make, monkeypatch):
@@ -367,24 +376,23 @@ def test_done_hover_holds_then_hides(make, monkeypatch):
     w.set_done("Готово", 1, False)
     p = QPointF(10, 10)
     QApplication.sendEvent(w, QEnterEvent(p, p, p))
-    QTest.qWait(200)
+    QTest.qWait(200)                            # negative check: must stay up while hovered
     assert w.isVisible() and w.state is IslandState.DONE
     QApplication.sendEvent(w, QEvent(QEvent.Type.Leave))
-    QTest.qWait(250)
-    assert not w.isVisible()
+    assert wait_for(lambda: not w.isVisible(), 2000)
 
 
 def test_hover_during_auto_fade_cancels_it(make, motion):
     motion(False)
     w = make(answer_seconds=0.05)
     w.set_done("Готово", 1, False)
-    QTest.qWait(150)                            # auto timer fired at 50 ms -> fading out now
+    assert wait_for(lambda: w.state is IslandState.HIDDEN, 2000)   # auto timer fired -> fading out
     assert w.state is IslandState.HIDDEN and w.isVisible()
     p = QPointF(10, 10)
     QApplication.sendEvent(w, QEnterEvent(p, p, p))
     assert w.state is IslandState.DONE
-    QTest.qWait(anim.FADE_OUT_MS + 100)
-    assert w.isVisible() and w.windowOpacity() == pytest.approx(1.0)
+    assert wait_for(lambda: not w._tween.running and w.windowOpacity() == pytest.approx(1.0), 2000)
+    assert w.isVisible()
 
 
 def test_error_and_stopped_fade_out(make):
@@ -393,8 +401,7 @@ def test_error_and_stopped_fade_out(make):
     assert w.state is IslandState.ERROR and w._shown_view.icon == "error"
     w.set_error("Зупинено", stopped=True)
     assert w._shown_view.icon == "stopped"
-    QTest.qWait(200)
-    assert not w.isVisible()
+    assert wait_for(lambda: not w.isVisible(), 2000)
 
 
 def test_hide_animated_stops_timers(isl):
@@ -440,20 +447,18 @@ def test_animated_morph_reaches_target(isl, motion):
     motion(False)
     isl.show_input([])
     assert isl._tween.running
-    QTest.qWait(anim.FADE_IN_MS + 150)
-    assert not isl._tween.running
+    assert wait_for(lambda: not isl._tween.running, 2000)
     assert isl.size().width() == 420 and isl.windowOpacity() == pytest.approx(1.0)
     type_text(isl._edit, "x")
     key(isl._edit, Qt.Key.Key_Return)
     assert isl._tween.running and isl._effect is not None     # geometry + cross-fade
     assert isl._loop.running
-    QTest.qWait(anim.MORPH_MS + 150)
-    assert not isl._tween.running and isl._effect is None
+    assert wait_for(lambda: not isl._tween.running and isl._effect is None, 2000)
     assert isl.width() == min(island_mod.RUNNING_W, 420)
     assert isl._radius == pytest.approx(min(theme.RADIUS_ISLAND, isl.height() / 2))
     assert isl._shown_view.icon == "pulse"
     isl.set_paused(3)
-    QTest.qWait(anim.MORPH_MS + 100)
+    assert wait_for(lambda: not isl._tween.running, 2000)
     assert isl._shown_view.icon == "pause" and isl._loop.running     # the countdown ring drains
     isl.set_question("?", ["a"], False)
     assert not isl._loop.running
@@ -658,8 +663,7 @@ def test_regression_auto_hidden_done_then_hotkey(make, motion):
     motion(False)
     w = make(answer_seconds=0.05)
     w.set_done("Готово", 5, True)
-    QTest.qWait(80 + anim.HIDE_MS + 200)                      # auto-hide fade finished
-    assert not w.isVisible()
+    assert wait_for(lambda: not w.isVisible(), 3000)    # auto-hide fade finished
     w.show_input([])
     assert not w._btn_macro.isVisible()
     settle(w)
@@ -871,10 +875,8 @@ def test_pause_ring_drains_and_stops(isl, motion):
     settle(isl)
     assert isl._shown_view.icon == "pause" and isl._loop.running
     f0 = isl._pause_fraction()
-    QTest.qWait(120)
-    assert isl._pause_fraction() < f0
-    QTest.qWait(400)
-    assert isl._pause_fraction() == 0.0 and not isl._loop.running
+    assert wait_for(lambda: isl._pause_fraction() < f0, 2000)
+    assert wait_for(lambda: isl._pause_fraction() == 0.0 and not isl._loop.running, 3000)
     isl.set_paused(5, countdown=False)                         # tray pause: no ring, no loop
     assert not isl._loop.running
     motion(True)
@@ -922,8 +924,8 @@ def test_button_hover_blends(isl, motion):
     p = QPointF(5, 5)
     QApplication.sendEvent(b, QEnterEvent(p, p, p))
     assert b._hover.running and b._hover.target == 1.0
-    QTest.qWait(anim.BUTTON_MS + 150)
-    assert b._hover.value == pytest.approx(1.0) and not b._hover.running
+    assert wait_for(lambda: not b._hover.running, 2000)
+    assert b._hover.value == pytest.approx(1.0)
     b.hide()
     assert b._hover.value == 0.0                               # never comes back looking hovered
     motion(True)
@@ -978,3 +980,37 @@ def test_every_state_paints(isl, motion):
         assert not isl.grab().isNull()
         settle(isl)
         assert not isl.grab().isNull()
+
+
+def _lum(c):
+    def ch(v):
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    return 0.2126 * ch(c.redF()) + 0.7152 * ch(c.greenF()) + 0.0722 * ch(c.blueF())
+
+
+def _contrast(a, b):
+    hi, lo = sorted((_lum(a), _lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_primary_button_states_keep_contrast(isl):
+    for b in (isl._btn_send, isl._btn_yes, isl._btn_resume):
+        assert b._fg == island_mod.ON_COLOR and b._fg_hover == island_mod.ON_COLOR
+        for bg in (b._bg, b._bg_hover, b._bg_pressed):
+            assert _contrast(b._fg, bg) >= 4.5
+
+
+@pytest.mark.parametrize("prior", ["done", "error", "running"])
+def test_show_input_from_other_view_is_instant_and_focused(isl, motion, prior):
+    motion(False)
+    if prior == "done":
+        isl.set_done("Готово", 1, False)
+    elif prior == "error":
+        isl.set_error("Помилка")
+    else:
+        isl.set_running("Крок", "sonnet", time.monotonic())
+    settle(isl)
+    isl.show_input([])
+    assert isl.state is IslandState.INPUT
+    assert isl._edit.isVisible()
+    assert isl._edit.hasFocus() or isl.focusWidget() is isl._edit

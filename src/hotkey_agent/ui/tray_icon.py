@@ -15,6 +15,7 @@ from hotkey_agent.win32 import window_style
 
 ICON_SIZES = (16, 20, 24, 32, 40, 48)
 MAX_TOOLTIP_CHARS = 127  # Windows truncates NOTIFYICONDATA.szTip at 127 characters
+TRACK_ALPHA = 102  # ~40 % light track: visible on a dark taskbar
 TWEEN_MIN_FRAME_S = 0.05  # re-render the tray icon at most ~20 fps during the percent tween
 
 
@@ -51,7 +52,7 @@ def render_icon(percent: float | None, size: int, paused: bool = False, busy: bo
         p.setBrush(theme.qcolor(theme.SURFACE))
         p.drawEllipse(QRectF(0.5, 0.5, size - 1.0, size - 1.0))
 
-        pen = QPen(theme.qcolor(theme.SURFACE_BORDER), thick)
+        pen = QPen(theme.qcolor(theme.TEXT_MUTED, TRACK_ALPHA), thick)
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -165,8 +166,11 @@ class TrayController(QObject):
         self._busy = False
         self._shown: float | None = None  # percent currently drawn (tweens towards self._percent)
         self._tween_ms = theme.ANIM_TRAY_MS
-        self._tween: QVariantAnimation | None = None
         self._last_frame = 0.0
+        self._tween = QVariantAnimation(self)   # reused for every percent change
+        self._tween.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._tween.valueChanged.connect(self._on_tween_value)
+        self._tween.finished.connect(self._on_tween_finished)
 
         self.tray = QSystemTrayIcon(self)
         self.menu = QMenu()
@@ -225,23 +229,16 @@ class TrayController(QObject):
 
     # ---- internals ----
     def _start_tween(self, target: float | None) -> None:
-        if self._tween is not None:
-            self._tween.stop()
-            self._tween = None
+        self._tween.stop()
         start = self._shown
         if start is None or target is None or start == target or self._tween_ms <= 0 or _reduce_motion():
             self._shown = target
             return
-        anim = QVariantAnimation(self)
-        anim.setStartValue(float(start))
-        anim.setEndValue(float(target))
-        anim.setDuration(self._tween_ms)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.valueChanged.connect(self._on_tween_value)
-        anim.finished.connect(self._on_tween_finished)
-        self._tween = anim
+        self._tween.setStartValue(float(start))
+        self._tween.setEndValue(float(target))
+        self._tween.setDuration(self._tween_ms)
         self._last_frame = 0.0
-        anim.start()
+        self._tween.start()
 
     def _on_tween_value(self, value) -> None:
         self._shown = float(value)
@@ -252,7 +249,6 @@ class TrayController(QObject):
 
     def _on_tween_finished(self) -> None:
         self._shown = self._percent
-        self._tween = None
         self._refresh()
 
     def _on_pause_toggled(self, checked: bool) -> None:

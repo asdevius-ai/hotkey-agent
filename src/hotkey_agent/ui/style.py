@@ -51,7 +51,7 @@ QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     border-radius: {th.RADIUS_BUTTON}px;
     padding: 6px 10px;
     selection-background-color: {th.ACCENT};
-    selection-color: {th.TEXT};
+    selection-color: {th.SURFACE};
 }}
 QPlainTextEdit, QTextEdit {{ border-radius: {th.RADIUS_INPUT}px; }}
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus,
@@ -62,7 +62,7 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
 QComboBox QAbstractItemView {{
     background-color: {th.SURFACE_RAISED}; color: {th.TEXT};
     border: 1px solid {th.SURFACE_BORDER};
-    selection-background-color: {th.ACCENT}; selection-color: {th.TEXT};
+    selection-background-color: {th.ACCENT}; selection-color: {th.SURFACE};
 }}
 
 QPushButton {{
@@ -76,15 +76,15 @@ QPushButton:hover {{ border-color: {th.ACCENT_SOFT}; }}
 QPushButton:pressed {{ background-color: {th.SURFACE_BORDER}; }}
 QPushButton:focus {{ border: 1px solid {th.ACCENT}; }}
 QPushButton:disabled {{ color: {th.TEXT_MUTED}; border-color: {th.SURFACE_RAISED}; }}
-QPushButton:default, QPushButton[primary="true"] {{
+QPushButton[primary="true"] {{
     background-color: {th.ACCENT};
     border: 1px solid {th.ACCENT};
-    color: {th.TEXT};
+    color: {th.SURFACE};
 }}
-QPushButton:default:hover, QPushButton[primary="true"]:hover {{
-    background-color: {th.ACCENT_HOVER}; border-color: {th.ACCENT_HOVER};
+QPushButton[primary="true"]:hover {{
+    background-color: {th.ACCENT_SOFT}; border-color: {th.ACCENT_SOFT};
 }}
-QPushButton:default:disabled, QPushButton[primary="true"]:disabled {{
+QPushButton[primary="true"]:disabled {{
     background-color: {th.SURFACE_RAISED}; border-color: {th.SURFACE_BORDER}; color: {th.TEXT_MUTED};
 }}
 
@@ -110,8 +110,8 @@ QListWidget, QListView, QTableView, QTreeView {{
     border: 1px solid {th.SURFACE_BORDER};
     border-radius: {th.RADIUS_INPUT}px;
     outline: 0;
-    selection-background-color: {_rgba(th.ACCENT, 46)};
-    selection-color: {th.TEXT};
+    selection-background-color: {th.ACCENT};
+    selection-color: {th.SURFACE};
     alternate-background-color: {th.SURFACE};
     gridline-color: {th.SURFACE_BORDER};
 }}
@@ -121,12 +121,12 @@ QListWidget::item {{
 }}
 QListWidget::item:hover {{ background-color: {_rgba(th.ACCENT, 22)}; }}
 QListWidget::item:selected {{
-    background-color: {_rgba(th.ACCENT, 46)};
-    border-left: 3px solid {th.ACCENT};
-    color: {th.TEXT};
+    background-color: {th.ACCENT};
+    border-left: 3px solid {th.ACCENT_SOFT};
+    color: {th.SURFACE};
 }}
 QTableView::item {{ padding: 4px 8px; }}
-QTableView::item:selected {{ background-color: {_rgba(th.ACCENT, 60)}; }}
+QTableView::item:selected {{ background-color: {th.ACCENT}; color: {th.SURFACE}; }}
 QHeaderView {{ background-color: {th.SURFACE_RAISED}; }}
 QHeaderView::section {{
     background-color: {th.SURFACE_RAISED}; color: {th.TEXT_MUTED};
@@ -146,7 +146,7 @@ QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
 QScrollBar::handle:horizontal {{ background: {th.SURFACE_BORDER}; border-radius: 4px; min-width: 24px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QMenu {{ background-color: {th.SURFACE_RAISED}; border: 1px solid {th.SURFACE_BORDER}; }}
-QMenu::item:selected {{ background-color: {th.ACCENT}; }}
+QMenu::item:selected {{ background-color: {th.ACCENT}; color: {th.SURFACE}; }}
 """
 
 

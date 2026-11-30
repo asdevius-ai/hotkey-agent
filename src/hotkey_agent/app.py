@@ -334,7 +334,7 @@ class App(QObject):
         self._apply_pending_restart()
         rec_id = self._add_history(text, msg, msg, "success" if ok else "error", "local", 0)
         if ok:
-            self.island.set_done(msg, rec_id, False)
+            self.island.set_done(msg, rec_id, False, msg)
         else:
             self.island.set_error(msg)
 
@@ -462,7 +462,7 @@ class App(QObject):
             self.island.hide_animated()
         elif ev.status == "success":
             self.last_success = _LastSuccess(run.text, list(ev.tool_calls))
-            self.island.set_done(ev.short, run.record_id, bool(ev.tool_calls))
+            self.island.set_done(ev.short, run.record_id, bool(ev.tool_calls), ev.full)
         else:
             self.island.set_error(ev.short, stopped=ev.status == "stopped")
 

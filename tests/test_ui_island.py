@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 from hotkey_agent.config import IslandCfg  # noqa: E402
 from hotkey_agent.ui import anim, theme  # noqa: E402
 from hotkey_agent.ui import island as island_mod  # noqa: E402
+from hotkey_agent.ui import mascot as mascot_mod  # noqa: E402
 from hotkey_agent.ui.island import (  # noqa: E402
     HistoryBrowser,
     Island,
@@ -51,7 +52,8 @@ def motion(monkeypatch):
 
 
 @pytest.fixture
-def make(qapp, motion):
+def make(qapp, motion, monkeypatch):
+    monkeypatch.setattr(mascot_mod, "user_mascot_dir", lambda: None)   # built-in mascot, no user files
     created: list[Island] = []
 
     def _make(**cfg) -> Island:
@@ -96,7 +98,18 @@ def type_text(edit, text):
 
 
 def fits_max(w: Island) -> bool:
-    return w.width() <= w._cfg.max_width and w.height() <= w._cfg.max_height
+    max_h = max(w._cfg.max_height, island_mod.EXPANDED_MAX_H) if w.expanded else w._cfg.max_height
+    return w.width() <= w._cfg.max_width and w.height() <= max_h
+
+
+def fits_expanded(w: Island) -> bool:
+    return (w.width() <= w._cfg.max_width
+            and w.height() <= max(w._cfg.max_height, island_mod.EXPANDED_MAX_H))
+
+
+def _dbl_ms() -> int:
+    from PySide6.QtGui import QGuiApplication
+    return QGuiApplication.styleHints().mouseDoubleClickInterval()
 
 
 # ------------------------------------------------------------------------------------- pure helpers
@@ -334,7 +347,7 @@ def test_pause_countdown_ticks(isl, qapp):
     assert isl._dynamic_text("countdown") == "Продовжу через 1 с"
 
 
-def test_done_click_opens_history_and_macro(isl):
+def test_done_double_click_opens_history_and_macro(isl):
     hist = recorder(isl.open_history)
     mac = recorder(isl.save_macro)
     isl.set_done("Блокнот відкрито", 7, True)
@@ -343,7 +356,7 @@ def test_done_click_opens_history_and_macro(isl):
     QTest.mouseClick(isl._btn_macro, Qt.MouseButton.LeftButton)
     assert len(mac) == 1 and hist == []
     assert not isl._btn_macro.isVisible()        # offered once
-    QTest.mouseClick(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(30, 20))
+    QTest.mouseDClick(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(30, 20))
     assert hist == [7]
     assert isl.state is IslandState.HIDDEN
 
@@ -352,7 +365,10 @@ def test_done_without_record_click_is_noop(isl):
     hist = recorder(isl.open_history)
     isl.set_done("Готово", None, False)
     QTest.mouseClick(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(30, 20))
+    QTest.mouseDClick(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(30, 20))
+    QTest.qWait(_dbl_ms() + 100)
     assert hist == [] and isl.state is IslandState.DONE
+    assert not isl.expanded                       # nothing more to show: a click does not expand
 
 
 def test_done_text_elided_to_two_lines(isl):
@@ -398,9 +414,10 @@ def test_hover_during_auto_fade_cancels_it(make, motion):
 def test_error_and_stopped_fade_out(make):
     w = make(answer_seconds=0.05)
     w.set_error("Не вдалося відкрити файл")
-    assert w.state is IslandState.ERROR and w._shown_view.icon == "error"
+    assert w.state is IslandState.ERROR and w._shown_view.icon == "mascot"
+    assert w._shown_view.mood == "error"
     w.set_error("Зупинено", stopped=True)
-    assert w._shown_view.icon == "stopped"
+    assert w._shown_view.texts[0].text == "Зупинено"
     assert wait_for(lambda: not w.isVisible(), 2000)
 
 
@@ -456,10 +473,12 @@ def test_animated_morph_reaches_target(isl, motion):
     assert wait_for(lambda: not isl._tween.running and isl._effect is None, 2000)
     assert isl.width() == min(island_mod.RUNNING_W, 420)
     assert isl._radius == pytest.approx(min(theme.RADIUS_ISLAND, isl.height() / 2))
-    assert isl._shown_view.icon == "pulse"
+    assert (isl._shown_view.icon, isl._shown_view.mood) == ("mascot", "thinking")   # step "Думаю…"
+    isl.set_step("Відкриваю Блокнот…")
+    assert isl._shown_view.mood == "working" and isl._loop.running
     isl.set_paused(3)
     assert wait_for(lambda: not isl._tween.running, 2000)
-    assert isl._shown_view.icon == "pause" and isl._loop.running     # the countdown ring drains
+    assert isl._shown_view.mood == "paused" and isl._loop.running     # the countdown ring drains
     isl.set_question("?", ["a"], False)
     assert not isl._loop.running
 
@@ -469,7 +488,7 @@ def test_reduce_motion_static_indicator(isl, motion):
     isl.set_running("крок", "haiku", time.monotonic())
     assert not isl._tween.running
     assert not isl._loop.running
-    assert isl._shown_view.icon == "dot"
+    assert isl._shown_view.icon == "mascot"                     # still drawn, just not moving
 
 
 # ------------------------------------------------------------------------------- interactive rects
@@ -584,7 +603,7 @@ def allowed_controls(w: Island) -> set[int]:
     elif s is IslandState.PAUSED:
         ws = [w._btn_resume, w._btn_cancel]
     elif s is IslandState.DONE:
-        ws = [w._btn_macro]
+        ws = [w._btn_macro] + ([w._full_view, w._btn_toggle] if w.expanded else [])
     else:                                   # RUNNING / ERROR / HIDDEN
         ws = []
     return {id(c) for c in ws}
@@ -596,6 +615,8 @@ def required_controls(w: Island) -> set[int]:
           IslandState.CONFIRM: [w._btn_yes, w._btn_no]}.get(s, [])
     if s is IslandState.DONE and w._offer_macro:
         ws = [w._btn_macro]
+    if s is IslandState.DONE and w.expanded:
+        ws = [*ws, w._full_view, w._btn_toggle]
     if s is IslandState.QUESTION:
         ws = list(w._option_btns[:len(w._options)]) + ([w._answer, w._btn_send] if w._allow_text else [])
     return {id(c) for c in ws}
@@ -729,7 +750,10 @@ def _walk(isl: Island, fast: bool):
     yield lambda: isl.set_paused(3)
     yield lambda: click(isl._btn_resume)
     yield lambda: isl.set_step("Друкую 12345*678")
-    yield lambda: isl.set_done("Результат: 8 369 910", 9, True)
+    yield lambda: isl.set_done("Результат: 8 369 910", 9, True, full="Результат: 8 369 910. " + LONG)
+    yield lambda: isl.set_expanded(True)
+    yield lambda: click(isl._btn_toggle)                      # "Згорнути"
+    yield lambda: isl.set_expanded(True)
     yield isl.hide_animated
     yield lambda: isl.show_input(["a"])
     yield submit
@@ -760,8 +784,8 @@ def test_state_walk_only_current_widgets_visible(make, motion, mode, cfg):
             assert_only_current_widgets(w)
             if w.state is IslandState.RUNNING:
                 assert_running_shows_step(w, w._step)
-        else:
-            assert fits_max(w)                                 # max respected mid-animation as well
+        else:                                                  # max respected mid-animation as well
+            assert fits_max(w) or (w._tween.running and fits_expanded(w))   # (collapsing answer)
     settle(w)
     assert_only_current_widgets(w)
     assert w.state is IslandState.DONE
@@ -866,14 +890,16 @@ def test_running_pulse_loop_only_while_running(isl, motion):
     assert not isl._loop.running                               # idle: nothing animates
     isl.set_done("ok", 1, False)
     settle(isl)
-    assert not isl._loop.running and not isl._tween.running and not isl._pop.running
+    assert isl._loop.running                                   # the short "done" hop ...
+    assert wait_for(lambda: not isl._loop.running, 3000)       # ... then nothing animates
+    assert not isl._tween.running and not isl._pop.running
 
 
 def test_pause_ring_drains_and_stops(isl, motion):
     motion(False)
     isl.set_paused(0.3)
     settle(isl)
-    assert isl._shown_view.icon == "pause" and isl._loop.running
+    assert isl._shown_view.mood == "paused" and isl._loop.running
     f0 = isl._pause_fraction()
     assert wait_for(lambda: isl._pause_fraction() < f0, 2000)
     assert wait_for(lambda: isl._pause_fraction() == 0.0 and not isl._loop.running, 3000)
@@ -1014,3 +1040,191 @@ def test_show_input_from_other_view_is_instant_and_focused(isl, motion, prior):
     assert isl.state is IslandState.INPUT
     assert isl._edit.isVisible()
     assert isl._edit.hasFocus() or isl.focusWidget() is isl._edit
+
+
+# ------------------------------------------------------------------- running width (regression check)
+
+@pytest.mark.parametrize("animated", [False, True])
+def test_running_width_with_app_flow(isl, motion, animated):
+    """The exact app.py sequence: show_input -> type -> Enter -> set_running("Думаю…") -> set_step.
+    The running island is wide enough for a short step and the timer (nothing elided)."""
+    motion(not animated)
+    isl.show_input([])
+    settle(isl)
+    type_text(isl._edit, "відкрий блокнот")
+    key(isl._edit, Qt.Key.Key_Return)
+    t0 = time.monotonic()
+    isl.set_running("Думаю…", "haiku", t0)
+    settle(isl)
+    for step in ("Думаю…", "Відкриваю Блокнот…"):
+        if step != "Думаю…":
+            isl.set_step(step)
+            settle(isl)
+        first = isl._shown_view.texts[0]
+        fm = QFontMetrics(first.font)
+        assert first.text == step                                   # not elided
+        assert isl.width() >= 260
+        assert isl.width() >= first.rect.left() + fm.horizontalAdvance(step) + island_mod.PAD_X
+        timer = next(x for x in isl._shown_view.texts if x.key == "timer")
+        assert QFontMetrics(timer.font).horizontalAdvance("00:03") <= timer.rect.width()
+        assert isl.rect().contains(first.rect) and isl.rect().contains(timer.rect)
+        assert isl.size() == isl._layout.size
+
+
+# --------------------------------------------------------------------------- done: expand / history
+
+def _click_body(w: Island) -> None:
+    QTest.mouseClick(w, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(8, 8))
+
+
+def test_done_single_click_expands_and_suspends_hide(make, motion):
+    w = make(answer_seconds=0.4)
+    hist = recorder(w.open_history)
+    w.set_done("Коротко: блокнот відкрито", 4, False, full=LONG * 4)
+    assert w._auto.isActive() and not w.expanded
+    collapsed_h = w.height()
+    _click_body(w)
+    assert not w.expanded and w._click.isActive()              # waits out the double-click interval
+    assert wait_for(lambda: w.expanded, _dbl_ms() + 1000)
+    assert hist == []
+    assert not w._auto.isActive() and w._auto_deadline is None    # auto-hide suspended
+    assert w.height() > collapsed_h
+    assert w._full_view.isVisible() and w._btn_toggle.isVisible()
+    assert w._full_view.toPlainText() == (LONG * 4).strip()
+    QTest.qWait(700)                                           # longer than answer_seconds
+    assert w.isVisible() and w.state is IslandState.DONE      # stayed up while expanded
+    _click_body(w)
+    assert wait_for(lambda: not w.expanded, _dbl_ms() + 1000)
+    assert w._auto.isActive() and not w._full_view.isVisible()   # hide timer restarted
+    assert w.height() == collapsed_h
+    assert wait_for(lambda: not w.isVisible(), 3000)
+
+
+def test_done_double_click_opens_history_without_expanding(isl):
+    hist = recorder(isl.open_history)
+    isl.set_done("Коротко", 11, False, full=LONG)
+    QTest.mouseDClick(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(8, 8))
+    assert hist == [11]
+    QTest.qWait(_dbl_ms() + 150)
+    assert not isl.expanded and isl.state is IslandState.HIDDEN
+
+
+def test_done_double_click_after_single_click_cancels_expand(isl):
+    """Real input: press, release (the single-click timer starts), then the 2nd press arrives as a
+    double-click event: the pending expand must be cancelled."""
+    hist = recorder(isl.open_history)
+    isl.set_done("Коротко", 12, False, full=LONG)
+    p = QPoint(8, 8)
+    QTest.mousePress(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+    QTest.mouseRelease(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+    assert isl._click.isActive()
+    QTest.mouseDClick(isl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+    assert not isl._click.isActive()
+    assert hist == [12]
+    QTest.qWait(_dbl_ms() + 150)
+    assert not isl.expanded
+
+
+def test_expanded_height_limit_scroll_and_selectable(make):
+    w = make(max_width=420, max_height=120)
+    w.set_done("Коротко", 1, True, full=LONG * 20)
+    w.set_expanded(True)
+    assert w.expanded
+    assert w.width() == 420
+    assert w._cfg.max_height < w.height() <= island_mod.EXPANDED_MAX_H
+    fv = w._full_view
+    assert fv.verticalScrollBar().maximum() > 0                   # longer than the box: scrolls
+    assert fv.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+    assert theme.TEXT in fv.styleSheet()
+    for c in w._visible_controls:
+        assert w.rect().contains(c.geometry())
+    g = w.geometry()
+    assert w.interactive_rects() == [g]                         # offscreen dpr 1: the expanded window
+    assert w.interactive_rects_snapshot() == [(g.x(), g.y(), g.x() + g.width(), g.y() + g.height())]
+    short = make()
+    short.set_done("Коротко", 1, False, full="Коротко. І ще одне речення.")
+    short.set_expanded(True)
+    assert short.expanded and short.height() < island_mod.EXPANDED_MAX_H   # sized to the text
+
+
+def test_expanded_controls_esc_and_macro(isl):
+    mac = recorder(isl.save_macro)
+    isl.set_done("Коротко", 3, True, full=LONG)
+    isl.set_expanded(True)
+    assert isl._btn_macro.isVisible()
+    QTest.mouseClick(isl._btn_macro, Qt.MouseButton.LeftButton)
+    assert len(mac) == 1
+    QTest.qWait(_dbl_ms() + 100)
+    assert isl.expanded                                         # the button did not toggle the view
+    QTest.mouseClick(isl._full_view.viewport(), Qt.MouseButton.LeftButton)
+    QTest.qWait(_dbl_ms() + 100)
+    assert isl.expanded                                         # clicks in the text select, not toggle
+    QTest.keyClick(isl._full_view, Qt.Key.Key_Escape)
+    assert not isl.expanded and isl._auto.isActive()
+    isl.set_expanded(True)
+    QTest.mouseClick(isl._btn_toggle, Qt.MouseButton.LeftButton)   # "Згорнути"
+    assert not isl.expanded
+    isl.set_expanded(True)
+    QTest.keyClick(isl, Qt.Key.Key_Escape)
+    assert not isl.expanded
+
+
+def test_expand_collapse_morph_is_animated_spring(isl, motion):
+    motion(False)
+    isl.set_done("Коротко", 3, False, full=LONG * 3)
+    settle(isl)
+    h0 = isl.height()
+    isl.set_expanded(True)
+    assert isl._tween.running and isl._tw["spring"]
+    for i in range(0, 101, 5):
+        isl._on_tween_step(i / 100)
+        assert isl.height() <= max(isl._cfg.max_height, island_mod.EXPANDED_MAX_H)
+    settle(isl)
+    assert isl.height() > h0 and isl._full_view.isVisible()
+    isl.set_expanded(False)
+    assert isl._tween.running
+    settle(isl)
+    assert isl.height() == h0 and not isl._full_view.isVisible()
+    motion(True)
+    isl.set_expanded(True)                                       # reduce motion: instant
+    assert not isl._tween.running and isl._full_view.isVisible()
+
+
+def test_new_result_or_hide_resets_expanded(isl):
+    isl.set_done("Коротко", 3, False, full=LONG)
+    isl.set_expanded(True)
+    isl.set_done("Інше", 4, False, full=LONG)
+    assert not isl.expanded
+    isl.set_expanded(True)
+    isl.hide_animated()
+    assert not isl._done_expanded
+    isl.set_running("Крок", "haiku", time.monotonic())
+    assert not isl._full_view.isVisible()
+
+
+# ----------------------------------------------------------------------------------------- mascot
+
+def _icon_image(w: Island):
+    return w.grab(w._shown_view.icon_rect.adjusted(-4, -4, 4, 4)).toImage()
+
+
+def test_mascot_in_states_animates_or_static(isl, motion):
+    motion(False)
+    isl.set_running("Відкриваю Блокнот…", "haiku", time.monotonic())
+    settle(isl)
+    a = _icon_image(isl)
+    QTest.qWait(250)
+    assert _icon_image(isl) != a                                # breathing / rotating
+    motion(True)
+    isl.set_running("Відкриваю Блокнот…", "haiku", time.monotonic())
+    settle(isl)
+    a = _icon_image(isl)
+    QTest.qWait(250)
+    assert _icon_image(isl) == a                                # reduce motion: a still pose
+    for apply, mood in ((lambda: isl.set_paused(3), "paused"),
+                        (lambda: isl.set_done("ok", 1, False), "done"),
+                        (lambda: isl.set_error("x"), "error")):
+        apply()
+        settle(isl)
+        assert (isl._shown_view.icon, isl._shown_view.mood) == ("mascot", mood)
+        assert not isl.grab().isNull()

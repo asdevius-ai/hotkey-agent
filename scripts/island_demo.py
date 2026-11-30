@@ -10,6 +10,9 @@ The input box appears first: type something and press Enter (or wait 6 s), Esc h
 Signals are printed to the console. The cycle also replays the "stale running view" regression:
 a result with the "Зберегти як макрос" offer auto-hides, the input box opens again with a long prompt and
 the running view must show only the current step (elided at the right), no old button, no prompt.
+The mascot shows every mood (thinking, working, paused, done, error); the first result expands to the
+full answer and collapses again by itself. Click a result to expand it yourself, double-click it to
+get the ``open_history`` signal. Your own mascot files in %APPDATA%/hotkey-agent/mascot are used too.
 """
 
 from __future__ import annotations
@@ -27,6 +30,9 @@ from hotkey_agent.i18n import t
 from hotkey_agent.ui import anim
 from hotkey_agent.ui.island import Island, IslandState
 
+FULL_ANSWER = ("Відкрив Блокнот, надрукував текст листа і зберіг файл на робочому столі як "
+               "чернетка.txt.\n\nЩо зроблено:\n1. Запустив Блокнот.\n2. Надрукував текст (12 рядків).\n"
+               "3. Зберіг файл і закрив зайві вікна.\n\nМожна відкрити файл і перевірити текст.\n\n") * 2
 LONG_PS = ("PowerShell: Get-ChildItem -Path $env:TEMP -Recurse -Filter *.log | Where-Object "
            "{ $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force -Verbose")
 
@@ -75,14 +81,16 @@ def main(argv: list[str]) -> int:
     at(2.0, lambda: island.set_paused(4.0))
     at(5.0, lambda: running("Продовжую"))
     at(2.0, lambda: island.set_done("Блокнот відкрито, текст надруковано і файл збережено на робочому "
-                                    "столі як чернетка.txt — можна перевіряти.", 1, True))
+                                    "столі як чернетка.txt — можна перевіряти.", 1, True, full=FULL_ANSWER))
+    at(1.5, lambda: island.set_expanded(True))      # what a single click does
+    at(3.0, lambda: island.set_expanded(False))
     # regression: the done view auto-hides (answer_seconds), then a new task starts
     at(island._cfg.answer_seconds + 1.5, reopen_with_long_prompt)
     at(2.5, submit_if_input)
     at(1.0, lambda: running("Відкриваю Калькулятор і рахую 12345 × 678 у вікні з дуже довгою назвою"))
     at(3.0, lambda: island.set_paused(0.0, title=t("island.tray_paused"), countdown=False))
     at(3.0, lambda: running("Продовжую"))
-    at(2.0, lambda: island.set_done("Результат: 8 369 910", 2, False))
+    at(2.0, lambda: island.set_done("Результат: 8 369 910", 2, False, full="Результат: 8 369 910"))
     at(4.0, lambda: island.set_error("Не вдалося знайти вікно Блокнота"))
     at(6.0, lambda: island.set_error("Зупинено", stopped=True))
     at(6.0, None)   # end of cycle

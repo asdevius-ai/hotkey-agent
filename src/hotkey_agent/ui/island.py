@@ -36,7 +36,14 @@ Design decisions (verified facts in brackets):
   window also resets every control and the shown view.
 * Motion: everything runs on Qt's animation timer only while something moves (no idle timers except the
   1 s running timer / pause countdown tick). Reduce motion (Windows "Show animations" off) makes every
-  duration 0 and the running indicator static.
+  duration 0 and the mascot a still pose.
+* Mascot (:mod:`hotkey_agent.ui.mascot`): running / paused / done / error show the animated spark
+  mascot in a ``MASCOT`` box. The frame clock (``anim.Loop``) runs only while it moves: always while
+  running, for the short done / error reaction, and for the draining pause ring around it.
+* DONE clicks: a single click on the body (buttons and the text view take their own clicks) expands
+  the full answer after ``styleHints().mouseDoubleClickInterval()``; a double click cancels that and
+  emits ``open_history``. Expanded, the auto-hide timer is suspended; click / Esc / "Згорнути" collapse
+  and restart it. The expanded height limit is ``max(cfg.max_height, EXPANDED_MAX_H)``.
 * Win32 calls are made only on the real "windows" Qt platform (skipped under ``offscreen`` in tests).
 """
 
@@ -68,11 +75,12 @@ from PySide6.QtGui import (
     QTextLayout,
     QTextOption,
 )
-from PySide6.QtWidgets import QAbstractButton, QGraphicsOpacityEffect, QLineEdit, QWidget
+from PySide6.QtWidgets import QAbstractButton, QGraphicsOpacityEffect, QLineEdit, QTextBrowser, QWidget
 
 from hotkey_agent.config import IslandCfg
 from hotkey_agent.i18n import t
 from hotkey_agent.ui import anim, theme
+from hotkey_agent.ui import mascot as mascot_mod
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +91,7 @@ PAD_X = 16
 PAD_Y = 12
 PAD_Y_COMPACT = 8       # one-glance states (running, paused)
 ICON = 20
+MASCOT = 30            # mascot box (running / paused / done / error)
 GAP = 12
 BTN_H = 28
 BTN_GAP = 8
@@ -102,6 +111,7 @@ LEAVE_GRACE_S = 1.5
 QUESTION_MAX_LINES = 3
 CONFIRM_COLLAPSED_LINES = 2
 DONE_MAX_LINES = 2
+EXPANDED_MAX_H = 320    # expanded answer: height limit (at least the configured max height)
 APPEAR_SCALE_W = 0.92   # first appearance grows from this fraction of the target size
 APPEAR_SCALE_H = 0.7
 ICON_POP_FROM = 0.8     # done / error icon pop-in scale
@@ -111,15 +121,12 @@ BG = theme.qcolor(theme.SURFACE, theme.SURFACE_ALPHA)
 EDGE = theme.qcolor(theme.SURFACE_BORDER)
 TEXT = theme.qcolor(theme.TEXT)
 TEXT_MUTED = theme.qcolor(theme.TEXT_MUTED)
-TRACK = theme.qcolor(theme.TEXT_MUTED, 64)
 ACCENT = theme.qcolor(theme.ACCENT)
 ACCENT_HOVER = theme.qcolor(theme.ACCENT_HOVER)
 ACCENT_SOFT = theme.qcolor(theme.ACCENT_SOFT)
 RAISED = theme.qcolor(theme.SURFACE_RAISED)
 ON_COLOR = theme.qcolor(theme.SURFACE)          # text / glyphs on ACCENT and on status fills
-SUCCESS = theme.qcolor(theme.SUCCESS)
 WARNING = theme.qcolor(theme.WARNING)
-ERROR = theme.qcolor(theme.ERROR)
 
 FONT_FAMILIES = [theme.FONT_FAMILY, theme.FONT_FALLBACK]
 
@@ -260,6 +267,7 @@ class _View:
     kind: IslandState
     icon: str = ""
     icon_rect: QRect = field(default_factory=QRect)
+    mood: str = ""         # icon "mascot": its mood
     texts: list[_Text] = field(default_factory=list)
 
 
@@ -371,6 +379,17 @@ def _answer_qss() -> str:
             f" QLineEdit:focus {{ border: 1px solid {theme.ACCENT}; }}")
 
 
+def _full_view_qss() -> str:
+    return (f"QTextBrowser {{ background: transparent; border: none; color: {theme.TEXT}; padding: 0px;"
+            f" selection-background-color: {theme.ACCENT}; selection-color: {theme.SURFACE}; }}"
+            f" QScrollBar:vertical {{ background: transparent; width: 6px; margin: 0px; }}"
+            f" QScrollBar::handle:vertical {{ background: {theme.SURFACE_BORDER}; border-radius: 3px;"
+            f" min-height: 24px; }}"
+            f" QScrollBar::handle:vertical:hover {{ background: {theme.TEXT_MUTED}; }}"
+            f" QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}"
+            f" QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}")
+
+
 def _style_edit(edit: QLineEdit, qss: str) -> None:
     edit.setFrame(False)
     edit.setStyleSheet(qss)
@@ -419,22 +438,18 @@ class Island(QWidget):
         self._bg_brush = QBrush(BG)
         self._edge_pen = QPen(EDGE, 1.0)
         self._focus_pen = QPen(ACCENT, 1.0)
-        self._track_pen = QPen(TRACK, 2.0)
-        self._ring_pen = QPen(WARNING, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         self._glyph_pen = QPen(ON_COLOR, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                                Qt.PenJoinStyle.RoundJoin)
         self._question_pen = QPen(ACCENT, 2.0)
-        self._stop_pen = QPen(ERROR, 2.0)
         self._tri_pen = QPen(WARNING, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                              Qt.PenJoinStyle.RoundJoin)
-        self._pulse_color = QColor(ACCENT)
-        self._pulse_pen = QPen(self._pulse_color, 1.6)
         self._halo_brush = QBrush(theme.qcolor(theme.ACCENT_SOFT, 70))
         self._pill_pen = QPen(EDGE, 1.0)
         self._pill_brush = QBrush(RAISED)
-        self._status_brushes = {"accent": QBrush(ACCENT), "success": QBrush(SUCCESS),
-                                "warning": QBrush(WARNING), "error": QBrush(ERROR),
+        self._status_brushes = {"accent": QBrush(ACCENT), "warning": QBrush(WARNING),
                                 "on": QBrush(ON_COLOR)}
+        # the mascot (built-in procedural spark; optional user files, looked up lazily on first paint)
+        self._mascot = mascot_mod.Mascot(lambda: mascot_mod.user_mascot_dir())
 
         # state
         self._state = IslandState.HIDDEN
@@ -451,6 +466,10 @@ class Island(QWidget):
         self._pause_title: str | None = None   # None: t("island.user_interrupted")
         self._pause_countdown = True
         self._done_text = ""
+        self._done_full = ""
+        self._done_expanded = False
+        self._done_truncated = False     # the collapsed answer did not show all of its text
+        self._dbl_consumed = False       # the release that ends a double click is not a single click
         self._record_id: int | None = None
         self._offer_macro = False
         self._error_text = ""
@@ -499,6 +518,17 @@ class Island(QWidget):
         self._btn_resume = PillButton(t("island.button.continue"), self._f_btn, self._body, primary=True)
         self._btn_cancel = PillButton(t("island.button.cancel"), self._f_btn, self._body)
         self._btn_macro = PillButton(t("island.button.save_macro"), self._f_btn, self._body)
+        self._full_view = QTextBrowser(self._body)      # expanded answer: plain text, selectable
+        self._full_view.setFont(self._f_main)
+        self._full_view.setFrameShape(QTextBrowser.Shape.NoFrame)
+        self._full_view.setOpenLinks(False)
+        self._full_view.setOpenExternalLinks(False)
+        self._full_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._full_view.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
+                                                | Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        self._full_view.setStyleSheet(_full_view_qss())
+        self._full_view.document().setDocumentMargin(0)
+        self._full_view.installEventFilter(self)
         self._option_btns: list[PillButton] = []
         self._btn_send.clicked.connect(self._on_send)
         self._btn_yes.clicked.connect(lambda: self._on_confirm(True))
@@ -509,7 +539,7 @@ class Island(QWidget):
         self._btn_macro.clicked.connect(self._on_macro)
         self._all_controls: list[QWidget] = [self._edit, self._answer, self._btn_send, self._btn_yes,
                                              self._btn_no, self._btn_toggle, self._btn_resume,
-                                             self._btn_cancel, self._btn_macro]
+                                             self._btn_cancel, self._btn_macro, self._full_view]
         for w in self._all_controls:
             w.hide()
 
@@ -524,6 +554,9 @@ class Island(QWidget):
         self._auto = QTimer(self)
         self._auto.setSingleShot(True)
         self._auto.timeout.connect(self._on_auto_hide)
+        self._click = QTimer(self)        # DONE: a single click waits out the double-click interval
+        self._click.setSingleShot(True)
+        self._click.timeout.connect(self._on_single_click)
 
         if self._native:
             self._apply_native_style()
@@ -604,12 +637,39 @@ class Island(QWidget):
         self._pause_countdown = bool(countdown)
         self._go(IslandState.PAUSED)
 
-    def set_done(self, short: str, record_id: int | None, offer_macro: bool) -> None:
+    def set_done(self, short: str, record_id: int | None, offer_macro: bool, full: str = "") -> None:
+        """Result view. ``full``: the whole answer, shown when the user clicks the island (expand);
+        a double click emits ``open_history(record_id)``."""
         self._done_text = short
+        self._done_full = full or ""
         self._record_id = record_id
         self._offer_macro = bool(offer_macro)
+        self._done_expanded = False
+        self._dbl_consumed = False
+        self._click.stop()
+        self._full_view.setPlainText(self._expand_text())
         self._go(IslandState.DONE)
         self._arm_auto_hide(self._cfg.answer_seconds)
+
+    @property
+    def expanded(self) -> bool:
+        """True while the DONE view shows the full answer."""
+        return self._state is IslandState.DONE and self._done_expanded
+
+    def set_expanded(self, on: bool) -> None:
+        """Expand / collapse the DONE view (click, the "Згорнути" link, Esc). Expanded suspends the
+        auto-hide timer; collapsing restarts it."""
+        on = bool(on) and self._can_expand()
+        if self._state is not IslandState.DONE or on == self._done_expanded:
+            return
+        self._done_expanded = on
+        self._click.stop()
+        if on:
+            self._auto.stop()
+            self._auto_deadline = None
+        self._go(IslandState.DONE, morph=True)
+        if not on:
+            self._arm_auto_hide(self._cfg.answer_seconds)
 
     def set_error(self, text: str, stopped: bool = False) -> None:
         self._error_text = text
@@ -626,6 +686,7 @@ class Island(QWidget):
         self._state = IslandState.HIDDEN
         self._auto.stop()
         self._auto_deadline = None
+        self._click.stop()
         self._tick.stop()
         self._loop.stop()
         if had_focus:
@@ -660,6 +721,27 @@ class Island(QWidget):
     def _max_h(self) -> int:
         return max(MIN_H, int(self._cfg.max_height))
 
+    def _expanded_max_h(self) -> int:
+        return max(self._max_h(), EXPANDED_MAX_H)
+
+    def _limit_h(self, state: IslandState) -> int:
+        return self._expanded_max_h() if state is IslandState.DONE and self._done_expanded else self._max_h()
+
+    def _expand_text(self) -> str:
+        return (self._done_full or self._done_text).strip()
+
+    def _can_expand(self) -> bool:
+        """Only when expanding shows more: a longer full answer, or a short one cut to two lines."""
+        full = self._done_full.strip()
+        return bool(full and full != self._done_text.strip()) or self._done_truncated
+
+    def _mascot_mood(self, state: IslandState) -> str:
+        if state is IslandState.RUNNING:
+            thinking = self._step in (t("island.thinking"), t("step.thinking"))
+            return "thinking" if thinking else "working"
+        return {IslandState.PAUSED: "paused", IslandState.DONE: "done",
+                IslandState.ERROR: "error"}.get(state, "idle")
+
     def _build(self, state: IslandState) -> _Layout:
         builder = {
             IslandState.INPUT: self._build_input,
@@ -671,16 +753,17 @@ class Island(QWidget):
             IslandState.ERROR: self._build_done,
         }[state]
         lay = builder(state)
-        lay.size = QSize(min(lay.size.width(), self._max_w()), min(lay.size.height(), self._max_h()))
+        lay.size = QSize(min(lay.size.width(), self._max_w()),
+                         min(lay.size.height(), self._limit_h(state)))
         lay.radius = min(lay.radius, lay.size.height() / 2)
         return lay
 
-    def _icon_rect(self, h: int, top: int | None = None) -> QRect:
-        y = (h - ICON) // 2 if top is None else top
-        return QRect(PAD_X, y, ICON, ICON)
+    def _icon_rect(self, h: int, top: int | None = None, size: int = ICON) -> QRect:
+        y = (h - size) // 2 if top is None else top
+        return QRect(PAD_X, y, size, size)
 
-    def _text_column(self, w: int) -> tuple[int, int]:
-        x0 = PAD_X + ICON + GAP
+    def _text_column(self, w: int, icon: int = ICON) -> tuple[int, int]:
+        x0 = PAD_X + icon + GAP
         return x0, w - x0 - PAD_X
 
     def _elide(self, text: str, fm: QFontMetrics, width: int) -> str:
@@ -697,12 +780,13 @@ class Island(QWidget):
         """Row 1: the current step (elided at the right). Row 2: model pill + elapsed timer, both in
         the small font on one shared row rect so their baselines match."""
         w = min(RUNNING_W, self._max_w())
-        x0, text_w = self._text_column(w)
+        x0, text_w = self._text_column(w, MASCOT)
         row2_h = max(self._fm_small.lineSpacing(), self._fm_small.height() + 4)
         content = self._lh + 2 + row2_h
         h = max(COMPACT_H, content + 2 * PAD_Y_COMPACT)
         top = (min(h, self._max_h()) - content) // 2
-        view = _View(state, "dot" if self._static else "pulse", self._icon_rect(min(h, self._max_h())))
+        view = _View(state, "mascot", self._icon_rect(min(h, self._max_h()), size=MASCOT),
+                     mood=self._mascot_mood(state))
         step = self._elide(self._step or t("island.state.running"), self._fm_main, text_w)
         view.texts.append(_Text(QRect(x0, top, text_w, self._lh), step, self._f_main, TEXT))
         y2 = top + self._lh + 2
@@ -810,7 +894,7 @@ class Island(QWidget):
 
     def _build_paused(self, state: IslandState) -> _Layout:
         w, h = self._max_w(), min(PAUSED_H, self._max_h())
-        x0 = PAD_X + ICON + GAP
+        x0 = PAD_X + MASCOT + GAP
         res_w, can_w = self._btn_resume.sizeHint().width(), self._btn_cancel.sizeHint().width()
         right = w - PAD_X
         full_title = self._pause_title or t("island.user_interrupted")
@@ -832,7 +916,8 @@ class Island(QWidget):
                 (self._btn_resume, QRect(right - can_w - BTN_GAP - res_w, by, res_w, BTN_H)),
             ]
             top = PAD_Y
-            view = _View(state, "pause", self._icon_rect(self._lh, PAD_Y + (self._lh - ICON) // 2))
+            view = _View(state, "mascot", self._icon_rect(self._lh, max(4, PAD_Y + (self._lh - MASCOT) // 2),
+                                                          MASCOT), mood="paused")
             title = self._elide(full_title, self._fm_title, text_w)
             view.texts.append(_Text(QRect(x0, top, text_w, self._lh), title, self._f_title, TEXT))
             if self._pause_countdown:
@@ -851,7 +936,7 @@ class Island(QWidget):
         ]
         text_w = max(0, right - can_w - BTN_GAP - res_w - GAP - x0)
         top = (h - self._lh - small_h) // 2
-        view = _View(state, "pause", self._icon_rect(h))
+        view = _View(state, "mascot", self._icon_rect(h, size=MASCOT), mood="paused")
         title = self._elide(full_title, self._fm_title, text_w)
         view.texts.append(_Text(QRect(x0, top, text_w, self._lh), title, self._f_title, TEXT))
         if self._pause_countdown:
@@ -860,26 +945,58 @@ class Island(QWidget):
         return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
 
     def _build_done(self, state: IslandState) -> _Layout:
+        if state is IslandState.DONE and self._done_expanded:
+            return self._build_expanded(state)
         w = self._max_w()
-        x0, iw = self._text_column(w)
+        x0, iw = self._text_column(w, MASCOT)
         controls: list[tuple[QWidget, QRect]] = []
         macro = state is IslandState.DONE and self._offer_macro
         macro_w = min(self._btn_macro.sizeHint().width(), iw // 2) if macro else 0
         text_w = iw - (macro_w + GAP if macro else 0)
         if state is IslandState.DONE:
-            text, icon = (self._done_text or t("island.state.done")), "check"
+            text = self._done_text or t("island.state.done")
         else:
             default = t("island.state.stopped") if self._stopped else t("island.state.error")
-            text, icon = (self._error_text or default), ("stopped" if self._stopped else "error")
+            text = self._error_text or default
         lines = wrap_elide(text, self._f_main, text_w, DONE_MAX_LINES) or [""]
+        if state is IslandState.DONE:
+            self._done_truncated = (len(wrap_lines(text, self._f_main, text_w)) > DONE_MAX_LINES
+                                    or (lines[-1].endswith(_ELLIPSIS) and not text.endswith(_ELLIPSIS)))
         h = max(COMPACT_H, 2 * PAD_Y + len(lines) * self._lh)
-        view = _View(state, icon, self._icon_rect(h))
+        view = _View(state, "mascot", self._icon_rect(h, size=MASCOT), mood=self._mascot_mood(state))
         y = (h - len(lines) * self._lh) // 2
         for line in lines:
             view.texts.append(_Text(QRect(x0, y, text_w, self._lh), line, self._f_main, TEXT))
             y += self._lh
         if macro:
             controls.append((self._btn_macro, QRect(x0 + iw - macro_w, (h - BTN_H) // 2, macro_w, BTN_H)))
+        return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
+
+    def _build_expanded(self, state: IslandState) -> _Layout:
+        """Full answer: a scrollable, selectable text view (height up to ``_expanded_max_h()``), then a
+        row with the "Згорнути" link and, when offered, "Зберегти як макрос"."""
+        w = self._max_w()
+        x0, iw = self._text_column(w, MASCOT)
+        bottom = ROW_GAP + BTN_H
+        avail = max(self._lh, self._expanded_max_h() - 2 * PAD_Y - bottom)
+        doc = self._full_view.document()
+        doc.setTextWidth(iw)
+        doc_h = math.ceil(doc.size().height())
+        if doc_h > avail:                    # the scroll bar takes width: measure the wrapped text again
+            doc.setTextWidth(max(1, iw - 8))
+            doc_h = math.ceil(doc.size().height())
+        body_h = max(min(doc_h, avail), MASCOT, self._lh)
+        h = 2 * PAD_Y + body_h + bottom
+        view = _View(state, "mascot", self._icon_rect(h, top=PAD_Y, size=MASCOT), mood="done")
+        controls: list[tuple[QWidget, QRect]] = [(self._full_view, QRect(x0, PAD_Y, iw, body_h))]
+        by = PAD_Y + body_h + ROW_GAP
+        macro_w = 0
+        if self._offer_macro:
+            macro_w = min(self._btn_macro.sizeHint().width(), iw // 2)
+            controls.append((self._btn_macro, QRect(x0 + iw - macro_w, by, macro_w, BTN_H)))
+        self._btn_toggle.setText(t("island.show_less"))
+        tw = min(self._btn_toggle.sizeHint().width(), iw - macro_w - (BTN_GAP if macro_w else 0))
+        controls.append((self._btn_toggle, QRect(x0 - 6, by, max(0, tw), BTN_H)))
         return _Layout(QSize(w, h), ISLAND_RADIUS, view, controls)
 
     # ====================================================================================== transitions
@@ -889,8 +1006,9 @@ class Island(QWidget):
             self._anchor = self._compute_anchor(self._win32_foreground() if self._native else 0)
         return QRect(self._anchor.x() - size.width() // 2, self._anchor.y(), size.width(), size.height())
 
-    def _go(self, state: IslandState) -> None:
-        """Lay out ``state`` and animate to it (morph from the current look, or appear)."""
+    def _go(self, state: IslandState, morph: bool = False) -> None:
+        """Lay out ``state`` and animate to it (morph from the current look, or appear). ``morph``:
+        same state, new shape (expand / collapse): spring + content cross-fade like a state change."""
         shown_kind = self._shown_view.kind
         appearing = not self.isVisible() or self._fading_from is not None
         self._fading_from = None
@@ -900,11 +1018,14 @@ class Island(QWidget):
         if state not in (IslandState.DONE, IslandState.ERROR):
             self._auto.stop()
             self._auto_deadline = None
+        if state is not IslandState.DONE:
+            self._done_expanded = False
+            self._click.stop()
         lay = self._build(state)
         self._layout = lay
         target = self._target_rect(lay.size)
-        self.setCursor(Qt.CursorShape.PointingHandCursor if state is IslandState.DONE
-                       and self._record_id is not None else Qt.CursorShape.ArrowCursor)
+        clickable = state is IslandState.DONE and (self._record_id is not None or self._can_expand())
+        self.setCursor(Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor)
         for w, _ in lay.controls:
             w.setEnabled(True)
         if not self.isVisible():
@@ -920,7 +1041,7 @@ class Island(QWidget):
             self._start_tween(rect_to=target, opacity_to=1.0, crossfade=False,
                               ms=anim.duration(anim.MORPH_MS), spring=True, fade_fast=True)
         else:
-            crossfade = shown_kind is not state
+            crossfade = shown_kind is not state or morph
             if not crossfade:
                 self._apply_view(lay)
             if (crossfade or appearing or self._tween.running or target != self.geometry()
@@ -950,6 +1071,10 @@ class Island(QWidget):
         kind = lay.view.kind
         if kind is IslandState.INPUT:
             self._edit.setFocus(Qt.FocusReason.OtherFocusReason)   # effective once the window is active
+        if lay.view.icon == "mascot":
+            self._mascot.set_mood(lay.view.mood, time.monotonic())  # starts done / error reactions
+            if self._loop_wanted():
+                self._loop.start()
         if kind is not prev_kind:
             if kind in (IslandState.DONE, IslandState.ERROR):
                 self._icon_scale = ICON_POP_FROM
@@ -1002,7 +1127,8 @@ class Island(QWidget):
         horizontal centre and the top edge never overshoot, so the shape stays anchored."""
         gc = anim.clamp01(g)
         w = min(self._max_w(), max(1, round(anim.lerp(a.width(), b.width(), g))))
-        h = min(self._max_h(), max(1, round(anim.lerp(a.height(), b.height(), g))))
+        cap_h = max(self._max_h(), a.height(), b.height())     # expanded answers may be taller
+        h = min(cap_h, max(1, round(anim.lerp(a.height(), b.height(), g))))
         cx = anim.lerp(a.x() + a.width() / 2.0, b.x() + b.width() / 2.0, gc)
         top = anim.lerp(a.y(), b.y(), gc)
         return QRect(round(cx - w / 2.0), round(top), w, h)
@@ -1058,6 +1184,8 @@ class Island(QWidget):
         self._fading_from = None
         self._auto_fade = False
         self._state = IslandState.HIDDEN
+        self._done_expanded = False
+        self._click.stop()
         self._focus = False
         self.hide()
         self._clear_effect()
@@ -1091,12 +1219,15 @@ class Island(QWidget):
     # ================================================================================ timers / motion
 
     def _loop_wanted(self) -> bool:
+        """The frame clock runs only while something moves: the mascot (running; the short done /
+        error reaction; an animated user mascot) or the draining pause ring."""
         if not self.isVisible() or self._static:
             return False
-        if self._state is IslandState.RUNNING:
-            return True
-        return (self._state is IslandState.PAUSED and self._pause_countdown
-                and self._pause_deadline > time.monotonic())
+        if self._state is IslandState.PAUSED:
+            return self._pause_countdown and self._pause_deadline > time.monotonic()
+        if self._state in (IslandState.RUNNING, IslandState.DONE, IslandState.ERROR):
+            return self._mascot.animating(time.monotonic())
+        return False
 
     def _update_motion(self) -> None:
         if self._loop_wanted():
@@ -1146,9 +1277,9 @@ class Island(QWidget):
             self.update(r.adjusted(-6, -6, 6, 6))
 
     def _on_loop_frame(self) -> None:
-        if self._shown_view.icon in ("pulse", "pause"):
+        if self._shown_view.icon == "mascot":
             self._update_icon()
-        if self._state is IslandState.PAUSED and time.monotonic() >= self._pause_deadline:
+        if not self._loop_wanted():          # reaction finished / countdown over: final still frame
             self._loop.stop()
             self._update_icon()
 
@@ -1177,8 +1308,8 @@ class Island(QWidget):
     def _on_auto_hide(self) -> None:
         if self._state not in (IslandState.DONE, IslandState.ERROR):
             return
-        if self._hovered:
-            return            # re-armed on leave
+        if self._hovered or self.expanded:
+            return            # re-armed on leave / on collapse
         self._auto_deadline = None
         self.hide_animated()
         self._auto_fade = self._fading_from is not None
@@ -1200,20 +1331,45 @@ class Island(QWidget):
             self._auto.start(int(max(LEAVE_GRACE_S, remaining) * 1000))
         super().leaveEvent(event)
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._dbl_consumed = False     # a plain press starts a new click (the 2nd press of a pair is a
+        super().mousePressEvent(event)  # MouseButtonDblClick event instead)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """DONE: a single click on the body (not on a button / the text view, those take their own
+        clicks) toggles the full answer after the double-click interval; a double click cancels it."""
         if (event.button() == Qt.MouseButton.LeftButton and self._state is IslandState.DONE
                 and self.rect().contains(event.position().toPoint())):
+            if self._dbl_consumed:
+                self._dbl_consumed = False
+            elif self._can_expand() or self._done_expanded:
+                self._click.start(max(1, QGuiApplication.styleHints().mouseDoubleClickInterval()))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._state is IslandState.DONE:
+            self._click.stop()                      # no expand for the first click of the pair
+            self._dbl_consumed = True
             rid = self._record_id
             if rid is not None:
                 self.open_history.emit(int(rid))
                 self.hide_animated()
             event.accept()
             return
-        super().mouseReleaseEvent(event)
+        super().mouseDoubleClickEvent(event)
+
+    def _on_single_click(self) -> None:
+        if self._state is IslandState.DONE:
+            self.set_expanded(not self._done_expanded)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape and self._state is IslandState.INPUT:
             self._dismiss()
+            return
+        if event.key() == Qt.Key.Key_Escape and self.expanded:
+            self.set_expanded(False)
             return
         super().keyPressEvent(event)
 
@@ -1221,6 +1377,10 @@ class Island(QWidget):
         et = event.type()
         if obj is self._edit and et == QEvent.Type.KeyPress:
             return self._input_key(event)  # type: ignore[arg-type]
+        if (obj is self._full_view and et == QEvent.Type.KeyPress
+                and event.key() == Qt.Key.Key_Escape and self.expanded):  # type: ignore[attr-defined]
+            self.set_expanded(False)
+            return True
         if obj is self._answer:
             if et == QEvent.Type.MouseButtonPress:
                 self._activate_for_typing(self._answer, capture_prev=True)
@@ -1345,6 +1505,8 @@ class Island(QWidget):
         if self._state is IslandState.CONFIRM:
             self._expanded = not self._expanded
             self._go(IslandState.CONFIRM)
+        elif self._state is IslandState.DONE:
+            self.set_expanded(False)            # the link reads "Згорнути" in the expanded answer
 
     def _on_resume(self) -> None:
         if self._state is not IslandState.PAUSED:
@@ -1385,7 +1547,10 @@ class Island(QWidget):
     def _paint_view(self, p: QPainter, view: _View, dirty: QRect | None = None) -> None:
         """``dirty``: only items intersecting it are drawn (pulse frames repaint just the icon)."""
         if dirty is None or dirty.intersects(view.icon_rect.adjusted(-6, -6, 6, 6)):
-            self._paint_icon(p, view.icon, view.icon_rect)
+            if view.icon == "mascot":
+                self._paint_mascot(p, view)
+            else:
+                self._paint_icon(p, view.icon, view.icon_rect)
         for item in view.texts:
             if dirty is not None and not dirty.intersects(item.rect):
                 continue
@@ -1405,84 +1570,37 @@ class Island(QWidget):
             p.setPen(item.color)
             p.drawText(item.rect, int(item.align), text)
 
+    def _paint_mascot(self, p: QPainter, view: _View) -> None:
+        """The mascot in its view's mood; the done / error pop-in scales it; the paused countdown is the
+        ring around it. Reduce motion: the settled still pose."""
+        rect = QRectF(view.icon_rect)
+        if rect.isEmpty():
+            return
+        p.save()
+        if view.mood in ("done", "error") and self._icon_scale != 1.0:
+            c = rect.center()
+            p.translate(c)
+            p.scale(self._icon_scale, self._icon_scale)
+            p.translate(-c)
+        ring = None
+        if view.mood == "paused" and self._pause_countdown:
+            ring = self._pause_fraction()
+        self._mascot.paint(p, rect, time.monotonic(), view.mood, still=self._static, ring=ring)
+        p.restore()
+
     def _paint_icon(self, p: QPainter, icon: str, rect: QRect) -> None:
         if not icon or rect.isNull():
             return
         rf = QRectF(rect).adjusted(1, 1, -1, -1)
         c = rf.center()
-        rad = rf.width() / 2
         b = self._status_brushes
         p.save()
-        if icon in ("check", "error", "stopped") and self._icon_scale != 1.0:
-            p.translate(c)
-            p.scale(self._icon_scale, self._icon_scale)
-            p.translate(-c)
         if icon == "input":
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(self._halo_brush)
             p.drawEllipse(c, 7.5, 7.5)
             p.setBrush(b["accent"])
             p.drawEllipse(c, 4.0, 4.0)
-        elif icon == "pulse":
-            ph = self._loop.phase
-            ring = 4.5 + (rad - 5.0) * anim.ease_out(ph)
-            self._pulse_color.setAlphaF(0.65 * (1.0 - ph))
-            self._pulse_pen.setColor(self._pulse_color)
-            p.setPen(self._pulse_pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(c, ring, ring)
-            dot = 4.0 + 0.8 * (0.5 - 0.5 * math.cos(2.0 * math.pi * ph))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(b["accent"])
-            p.drawEllipse(c, dot, dot)
-        elif icon == "dot":
-            p.setPen(self._track_pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(rf.adjusted(1, 1, -1, -1))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(b["accent"])
-            p.drawEllipse(c, 4.0, 4.0)
-        elif icon == "pause":
-            ring_r = rf.adjusted(1, 1, -1, -1)
-            p.setPen(self._track_pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(ring_r)
-            if self._pause_countdown:
-                frac = self._pause_fraction()
-                if frac > 0.0:
-                    p.setPen(self._ring_pen)
-                    p.drawArc(ring_r, 90 * 16, -round(frac * 360 * 16))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(b["warning"])
-            bw, bh = 2.4, 7.0
-            p.drawRoundedRect(QRectF(c.x() - 3.6, c.y() - bh / 2, bw, bh), 1.0, 1.0)
-            p.drawRoundedRect(QRectF(c.x() + 1.2, c.y() - bh / 2, bw, bh), 1.0, 1.0)
-        elif icon == "check":
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(b["success"])
-            p.drawEllipse(rf)
-            path = QPainterPath()
-            path.moveTo(c.x() - 4.0, c.y() + 0.3)
-            path.lineTo(c.x() - 1.2, c.y() + 3.0)
-            path.lineTo(c.x() + 4.2, c.y() - 2.8)
-            p.setPen(self._glyph_pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(path)
-        elif icon == "error":
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(b["error"])
-            p.drawEllipse(rf)
-            d = 3.4
-            p.setPen(self._glyph_pen)
-            p.drawLine(QPointF(c.x() - d, c.y() - d), QPointF(c.x() + d, c.y() + d))
-            p.drawLine(QPointF(c.x() - d, c.y() + d), QPointF(c.x() + d, c.y() - d))
-        elif icon == "stopped":
-            p.setPen(self._stop_pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(rf.adjusted(1, 1, -1, -1))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(b["error"])
-            p.drawRoundedRect(QRectF(c.x() - 3.5, c.y() - 3.5, 7.0, 7.0), 1.5, 1.5)
         elif icon == "confirm":
             tri = QPainterPath()
             tri.moveTo(c.x(), rf.top() + 1.5)
